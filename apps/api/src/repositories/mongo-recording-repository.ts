@@ -1,5 +1,5 @@
 import type { Db, Document } from 'mongodb';
-import type { AnalysisState, RecordingMetadata } from '@itc/domain';
+import type { AnalysisState, DenoisingState, RecordingMetadata } from '@itc/domain';
 import type {
   CreateRecordingInput,
   CreateRecordingResult,
@@ -7,6 +7,8 @@ import type {
   RecordingFilters,
   RecordingPage,
   RecordingRepository,
+  ServerDenoisedAnalysisAudioMetadata,
+  ServerDenoiseStateUpdate,
   StoredObjectMetadata,
   VisitRecord,
   CreateVisitInput
@@ -81,7 +83,11 @@ export class MongoRecordingRepository implements RecordingRepository {
       this.recordings.createIndex({ id: 1 }, { unique: true, name: 'recording_id_unique' }),
       this.recordings.createIndex({ visitId: 1, startedAt: -1 }, { name: 'recording_visit_history' }),
       this.recordings.createIndex({ syncState: 1, startedAt: -1 }, { name: 'recording_sync_queue' }),
-      this.recordings.createIndex({ analysisState: 1, startedAt: -1 }, { name: 'recording_transcription_queue' })
+      this.recordings.createIndex({ analysisState: 1, startedAt: -1 }, { name: 'recording_transcription_queue' }),
+      this.recordings.createIndex(
+        { syncState: 1, 'denoisedAnalysisAudio.state': 1, 'denoisedAnalysisAudio.syncState': 1 },
+        { name: 'recording_analysis_audio_queue' }
+      )
     ]);
   }
 
@@ -241,6 +247,7 @@ export class MongoRecordingRepository implements RecordingRepository {
       id,
       syncState: 'uploaded',
       'denoisedAnalysisAudio.state': 'ready',
+      'denoisedAnalysisAudio.source': { $ne: 'server' },
       'denoisedAnalysisAudio.byteLength': stored.byteLength,
       'denoisedAnalysisAudio.mimeType': stored.mimeType
     };
@@ -250,16 +257,20 @@ export class MongoRecordingRepository implements RecordingRepository {
     if (!found || !found.denoisedAnalysisAudio) return undefined;
     const denoisedAnalysisAudio = {
       ...found.denoisedAnalysisAudio,
+      state: 'ready' as const,
+      source: 'device' as const,
       syncState: 'uploaded' as const,
       objectKey: stored.objectKey,
       byteLength: stored.byteLength,
       mimeType: stored.mimeType,
-      sha256: stored.sha256
+      sha256: stored.sha256,
+      updatedAt: new Date().toISOString()
     };
     const updateQuery: Document = {
       id,
       syncState: 'uploaded',
       'denoisedAnalysisAudio.state': 'ready',
+      'denoisedAnalysisAudio.source': { $ne: 'server' },
       'denoisedAnalysisAudio.byteLength': stored.byteLength,
       'denoisedAnalysisAudio.mimeType': stored.mimeType
     };
@@ -274,17 +285,114 @@ export class MongoRecordingRepository implements RecordingRepository {
     return saved;
   }
 
-  async findRecordingsWithoutTranscription(limit = 100): Promise<string[]> {
-    const missing = await this.recordings.aggregate<{ id: string }>([
-      { $match: {
+  async beginServerDenoise(id: string): Promise<RecordingMetadata | undefined> {
+    const now = new Date();
+    await this.recordings.updateOne(
+      {
+        id,
         syncState: 'uploaded',
-        'denoisedAnalysisAudio.state': 'ready',
-        'denoisedAnalysisAudio.sampleRateHz': 48000,
-        'denoisedAnalysisAudio.durationSeconds': { $gt: 0 },
-        'denoisedAnalysisAudio.syncState': 'uploaded',
-        'denoisedAnalysisAudio.objectKey': { $type: 'string' },
-        'denoisedAnalysisAudio.sha256': { $type: 'string' }
-      } },
+        $or: [
+          { 'denoisedAnalysisAudio.state': { $ne: 'ready' } },
+          { 'denoisedAnalysisAudio.syncState': { $ne: 'uploaded' } },
+          { 'denoisedAnalysisAudio.objectKey': { $exists: false } },
+          { 'denoisedAnalysisAudio.sha256': { $exists: false } }
+        ]
+      },
+      {
+        $set: {
+          'denoisedAnalysisAudio.state': 'queued',
+          'denoisedAnalysisAudio.source': 'server',
+          'denoisedAnalysisAudio.syncState': 'queued',
+          'denoisedAnalysisAudio.updatedAt': now
+        },
+        $unset: {
+          'denoisedAnalysisAudio.errorCode': '',
+          'denoisedAnalysisAudio.errorMessage': ''
+        }
+      }
+    );
+    return this.getRecording(id);
+  }
+
+  async setServerDenoiseState(
+    id: string,
+    state: DenoisingState,
+    update: ServerDenoiseStateUpdate = {}
+  ): Promise<boolean> {
+    const set: Document = {
+      'denoisedAnalysisAudio.state': state,
+      'denoisedAnalysisAudio.source': 'server',
+      'denoisedAnalysisAudio.syncState': state === 'ready' ? 'uploaded' : 'queued',
+      'denoisedAnalysisAudio.updatedAt': new Date()
+    };
+    if (update.errorCode !== undefined) set['denoisedAnalysisAudio.errorCode'] = update.errorCode;
+    if (update.errorMessage !== undefined) set['denoisedAnalysisAudio.errorMessage'] = update.errorMessage;
+    if (update.attempts !== undefined) set['denoisedAnalysisAudio.attempts'] = update.attempts;
+    const result = await this.recordings.updateOne(
+      {
+        id,
+        syncState: 'uploaded',
+        $or: [
+          { 'denoisedAnalysisAudio.source': { $ne: 'server' } },
+          { 'denoisedAnalysisAudio.state': { $ne: 'ready' } },
+          { 'denoisedAnalysisAudio.syncState': { $ne: 'uploaded' } }
+        ]
+      },
+      { $set: set }
+    );
+    return result.matchedCount === 1;
+  }
+
+  async completeServerDenoisedAnalysisAudio(
+    id: string,
+    stored: StoredObjectMetadata,
+    metadata: ServerDenoisedAnalysisAudioMetadata
+  ): Promise<RecordingMetadata | undefined> {
+    const now = new Date();
+    const denoisedAnalysisAudio = {
+      state: 'ready' as const,
+      source: 'server' as const,
+      syncState: 'uploaded' as const,
+      objectKey: stored.objectKey,
+      byteLength: stored.byteLength,
+      mimeType: stored.mimeType,
+      sha256: stored.sha256,
+      sampleRateHz: metadata.sampleRateHz,
+      durationSeconds: metadata.durationSeconds,
+      model: metadata.model,
+      modelVersion: metadata.modelVersion,
+      updatedAt: now.toISOString()
+    };
+    const result = await this.recordings.updateOne(
+      {
+        id,
+        syncState: 'uploaded',
+        $or: [
+          { 'denoisedAnalysisAudio.source': { $ne: 'server' } },
+          { 'denoisedAnalysisAudio.state': { $ne: 'ready' } },
+          { 'denoisedAnalysisAudio.syncState': { $ne: 'uploaded' } }
+        ]
+      },
+      {
+        $set: { denoisedAnalysisAudio },
+        $unset: {
+          'denoisedAnalysisAudio.errorCode': '',
+          'denoisedAnalysisAudio.errorMessage': ''
+        }
+      }
+    );
+    if (result.matchedCount !== 1) return undefined;
+    const saved = await this.getRecording(id);
+    const savedAudio = saved?.denoisedAnalysisAudio;
+    if (!savedAudio || savedAudio.objectKey !== stored.objectKey || savedAudio.sha256 !== stored.sha256
+      || savedAudio.byteLength !== stored.byteLength || savedAudio.mimeType !== stored.mimeType
+      || savedAudio.syncState !== 'uploaded' || savedAudio.source !== 'server') return undefined;
+    return saved;
+  }
+
+  async findRecordingsWithoutPipelineJob(limit = 100): Promise<string[]> {
+    const missing = await this.recordings.aggregate<{ id: string }>([
+      { $match: { syncState: 'uploaded', objectKey: { $type: 'string' } } },
       { $lookup: { from: 'transcription_jobs', localField: 'id', foreignField: 'recordingId', as: 'jobs' } },
       { $match: { 'jobs.0': { $exists: false } } },
       { $limit: limit },
@@ -304,10 +412,10 @@ export class MongoRecordingRepository implements RecordingRepository {
       error: ['preparing', 'transcribing', 'analyzing']
     };
     const result = await this.recordings.updateOne(
-      { id, analysisState: { $in: allowedFrom[next] } },
+      { id, $or: [{ analysisState: { $in: allowedFrom[next] } }, { analysisState: next }] },
       { $set: { analysisState: next } }
     );
-    return result.modifiedCount === 1;
+    return result.matchedCount === 1;
   }
 
   async transitionConversationAnalysisState(

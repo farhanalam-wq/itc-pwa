@@ -17,7 +17,15 @@ export interface TranscriptionJob {
   turns?: RecordingTranscriptTurn[];
   diarizer?: { model: string; revision?: string };
   mode?: 'diarized';
-  stage?: 'diarizing' | 'transcribing';
+  stage?: 'preparing' | 'denoising' | 'diarizing' | 'transcribing';
+  analysisAudioSource?: 'device' | 'server';
+  denoiseJobId?: string;
+  denoiseModel?: string;
+  denoiseModelVersion?: string;
+  denoiseStartedAt?: string;
+  denoiseCompletedAt?: string;
+  nextAttemptAt?: string;
+  lastErrorStage?: 'preparing' | 'denoising' | 'diarizing' | 'transcribing';
   diarization?: {
     modalJobId?: string;
     audioSha256?: string;
@@ -36,8 +44,29 @@ export interface TranscriptionJob {
 export interface TranscriptionJobRepository {
   enqueue(recordingId: string, model?: string, mode?: 'diarized', artifact?: { objectKey: string; sha256: string }): Promise<TranscriptionJob>;
   reprocess(recordingId: string, artifact?: { objectKey: string; sha256: string }): Promise<TranscriptionJob | undefined>;
-  checkpoint(recordingId: string, attempt: number, update: Partial<Pick<TranscriptionJob, 'stage' | 'diarization'>>): Promise<boolean>;
+  checkpoint(recordingId: string, attempt: number, update: Partial<Pick<TranscriptionJob,
+    | 'stage'
+    | 'diarization'
+    | 'analysisAudioObjectKey'
+    | 'analysisAudioSha256'
+    | 'analysisAudioSource'
+    | 'denoiseJobId'
+    | 'denoiseModel'
+    | 'denoiseModelVersion'
+    | 'denoiseStartedAt'
+    | 'denoiseCompletedAt'
+    | 'lastErrorStage'
+  >>): Promise<boolean>;
   retry(recordingId: string): Promise<TranscriptionJob | undefined>;
+  scheduleRetry(input: {
+    recordingId: string;
+    attempt: number;
+    errorCode: string;
+    errorMessage: string;
+    stage?: TranscriptionJob['stage'];
+    nextAttemptAt: Date;
+    now?: Date;
+  }): Promise<TranscriptionJob | undefined>;
   get(recordingId: string): Promise<TranscriptionJob | undefined>;
   delete(recordingId: string): Promise<void>;
   claimNext(recordingId?: string, now?: Date): Promise<TranscriptionJob | undefined>;
@@ -61,11 +90,12 @@ export interface TranscriptionJobRepository {
   }): Promise<TranscriptionJob | undefined>;
 }
 
-interface TranscriptionJobDocument extends Omit<TranscriptionJob, 'createdAt' | 'updatedAt' | 'processingStartedAt' | 'completedAt'>, Document {
+interface TranscriptionJobDocument extends Omit<TranscriptionJob, 'createdAt' | 'updatedAt' | 'processingStartedAt' | 'completedAt' | 'nextAttemptAt'>, Document {
   createdAt: Date;
   updatedAt: Date;
   processingStartedAt?: Date;
   completedAt?: Date;
+  nextAttemptAt?: Date;
 }
 
 function jobValue(document: WithId<TranscriptionJobDocument>): TranscriptionJob {
@@ -75,7 +105,8 @@ function jobValue(document: WithId<TranscriptionJobDocument>): TranscriptionJob 
     createdAt: document.createdAt.toISOString(),
     updatedAt: document.updatedAt.toISOString(),
     processingStartedAt: document.processingStartedAt?.toISOString(),
-    completedAt: document.completedAt?.toISOString()
+    completedAt: document.completedAt?.toISOString(),
+    nextAttemptAt: document.nextAttemptAt?.toISOString()
   };
 }
 
@@ -91,7 +122,8 @@ export class MongoTranscriptionRepository {
     await Promise.all([
       this.jobs.createIndex({ recordingId: 1 }, { unique: true, name: 'transcription_recording_unique' }),
       this.jobs.createIndex({ state: 1, createdAt: 1 }, { name: 'transcription_queue_order' }),
-      this.jobs.createIndex({ state: 1, processingStartedAt: 1 }, { name: 'transcription_expired_lease' })
+      this.jobs.createIndex({ state: 1, processingStartedAt: 1 }, { name: 'transcription_expired_lease' }),
+      this.jobs.createIndex({ state: 1, nextAttemptAt: 1 }, { name: 'transcription_retry_order' })
     ]);
   }
 
@@ -112,6 +144,7 @@ export class MongoTranscriptionRepository {
           provider: 'openai',
           model,
           ...(mode ? { mode } : {}),
+          stage: 'preparing',
           ...(artifact ? { analysisAudioObjectKey: artifact.objectKey, analysisAudioSha256: artifact.sha256 } : {}),
           attempts: 0,
           createdAt: now,
@@ -133,12 +166,15 @@ export class MongoTranscriptionRepository {
       { recordingId, state: { $in: ['completed', 'failed'] } },
       {
         $set: {
-          state: 'queued', mode: 'diarized', updatedAt: new Date(),
+          state: 'queued', mode: 'diarized', stage: 'preparing', updatedAt: new Date(),
           ...(artifact ? { analysisAudioObjectKey: artifact.objectKey, analysisAudioSha256: artifact.sha256 } : {})
         },
         $unset: {
-          stage: '', diarization: '', errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '',
-          completedAt: '', transcriptText: '', turns: '', diarizer: '', languageCodes: ''
+          diarization: '', errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '',
+          completedAt: '', transcriptText: '', turns: '', diarizer: '', languageCodes: '',
+          nextAttemptAt: '', lastErrorStage: '', denoiseJobId: '', denoiseModel: '', denoiseModelVersion: '',
+          denoiseStartedAt: '', denoiseCompletedAt: '',
+          ...(artifact ? {} : { analysisAudioObjectKey: '', analysisAudioSha256: '', analysisAudioSource: '' })
         }
       },
       { returnDocument: 'after' }
@@ -149,7 +185,19 @@ export class MongoTranscriptionRepository {
   async checkpoint(
     recordingId: string,
     attempt: number,
-    update: Partial<Pick<TranscriptionJob, 'stage' | 'diarization'>>
+    update: Partial<Pick<TranscriptionJob,
+      | 'stage'
+      | 'diarization'
+      | 'analysisAudioObjectKey'
+      | 'analysisAudioSha256'
+      | 'analysisAudioSource'
+      | 'denoiseJobId'
+      | 'denoiseModel'
+      | 'denoiseModelVersion'
+      | 'denoiseStartedAt'
+      | 'denoiseCompletedAt'
+      | 'lastErrorStage'
+    >>
   ): Promise<boolean> {
     const now = new Date();
     const result = await this.jobs.updateOne(
@@ -164,11 +212,45 @@ export class MongoTranscriptionRepository {
     await this.jobs.updateOne(
       { recordingId, state: 'failed', retryable: true },
       {
-        $set: { state: 'queued', updatedAt: new Date() },
-        $unset: { errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '' }
+        $set: { state: 'queued', stage: 'preparing', updatedAt: new Date() },
+        $unset: {
+          errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '',
+          nextAttemptAt: '', lastErrorStage: '', denoiseJobId: '', denoiseModel: '',
+          denoiseModelVersion: '', denoiseStartedAt: '', denoiseCompletedAt: ''
+        }
       }
     );
     return this.get(recordingId);
+  }
+
+  /** Requeues a transiently failed job after a backoff without marking it terminal. */
+  async scheduleRetry(input: {
+    recordingId: string;
+    attempt: number;
+    errorCode: string;
+    errorMessage: string;
+    stage?: TranscriptionJob['stage'];
+    nextAttemptAt: Date;
+    now?: Date;
+  }): Promise<TranscriptionJob | undefined> {
+    const now = input.now ?? new Date();
+    const updated = await this.jobs.findOneAndUpdate(
+      { recordingId: input.recordingId, state: 'processing', attempts: input.attempt },
+      {
+        $set: {
+          state: 'queued',
+          errorCode: input.errorCode,
+          errorMessage: input.errorMessage,
+          retryable: true,
+          nextAttemptAt: input.nextAttemptAt,
+          ...(input.stage ? { stage: input.stage, lastErrorStage: input.stage } : {}),
+          updatedAt: now
+        },
+        $unset: { processingStartedAt: '' }
+      },
+      { returnDocument: 'after' }
+    );
+    return updated ? jobValue(updated) : undefined;
   }
 
   async get(recordingId: string): Promise<TranscriptionJob | undefined> {
@@ -188,7 +270,10 @@ export class MongoTranscriptionRepository {
     const staleBefore = new Date(now.getTime() - this.leaseMs);
     const eligibility: Document = {
       $or: [
-        { state: 'queued' },
+        {
+          state: 'queued',
+          $or: [{ nextAttemptAt: { $exists: false } }, { nextAttemptAt: { $lte: now } }]
+        },
         { state: 'processing', processingStartedAt: { $lt: staleBefore } }
       ]
     };
@@ -198,7 +283,8 @@ export class MongoTranscriptionRepository {
       {
         // Normalize pre-mandatory-mode jobs when they enter the diarized worker.
         $set: { state: 'processing', mode: 'diarized', processingStartedAt: now, updatedAt: now },
-        $inc: { attempts: 1 }
+        $inc: { attempts: 1 },
+        $unset: { nextAttemptAt: '' }
       },
       { sort: { createdAt: 1 }, returnDocument: 'after' }
     );
@@ -230,7 +316,11 @@ export class MongoTranscriptionRepository {
           updatedAt: now,
           completedAt: now
         },
-        $unset: { errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '', stage: '', diarization: '', ...(input.turns ? {} : { turns: '' }), ...(input.diarizer ? {} : { diarizer: '' }) }
+        $unset: {
+          errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '', stage: '', diarization: '',
+          nextAttemptAt: '', lastErrorStage: '',
+          ...(input.turns ? {} : { turns: '' }), ...(input.diarizer ? {} : { diarizer: '' })
+        }
       },
       { returnDocument: 'after' }
     );

@@ -68,7 +68,7 @@ async function start(): Promise<void> {
     if (draining) return;
     draining = true;
     try {
-      for (const id of await repository.findRecordingsWithoutTranscription()) {
+      for (const id of await repository.findRecordingsWithoutPipelineJob()) {
         try {
           await transcriptionWorker.enqueue(id);
         } catch (error) {

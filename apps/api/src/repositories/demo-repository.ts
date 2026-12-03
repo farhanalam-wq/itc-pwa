@@ -2,6 +2,7 @@ import type {
   AnalysisState,
   ConversationAnalysisState,
   DenoisedAnalysisAudioInput,
+  DenoisingState,
   RecordingMetadata,
   SyncState
 } from '@itc/domain';
@@ -63,6 +64,19 @@ export interface StoredObjectMetadata {
   sha256: string;
 }
 
+export interface ServerDenoisedAnalysisAudioMetadata {
+  durationSeconds: number;
+  sampleRateHz: 48_000;
+  model: string;
+  modelVersion: string;
+}
+
+export interface ServerDenoiseStateUpdate {
+  errorCode?: string;
+  errorMessage?: string;
+  attempts?: number;
+}
+
 export interface RecordingRepository {
   createVisit(input: CreateVisitInput): Promise<CreateResult<VisitRecord>>;
   getVisit(id: string): Promise<VisitRecord | undefined>;
@@ -75,9 +89,16 @@ export interface RecordingRepository {
   listRecordings(filters: RecordingFilters): Promise<RecordingPage>;
   completeRecording(id: string, stored: StoredObjectMetadata): Promise<RecordingMetadata | undefined>;
   completeDenoisedAnalysisAudio(id: string, stored: StoredObjectMetadata): Promise<RecordingMetadata | undefined>;
+  beginServerDenoise(id: string): Promise<RecordingMetadata | undefined>;
+  setServerDenoiseState(id: string, state: DenoisingState, update?: ServerDenoiseStateUpdate): Promise<boolean>;
+  completeServerDenoisedAnalysisAudio(
+    id: string,
+    stored: StoredObjectMetadata,
+    metadata: ServerDenoisedAnalysisAudioMetadata
+  ): Promise<RecordingMetadata | undefined>;
   transitionAnalysisState(id: string, next: AnalysisState): Promise<boolean>;
   transitionConversationAnalysisState(id: string, next: ConversationAnalysisState): Promise<boolean>;
-  findRecordingsWithoutTranscription(limit?: number): Promise<string[]>;
+  findRecordingsWithoutPipelineJob(limit?: number): Promise<string[]>;
 }
 
 function visitInputMatches(visit: VisitRecord, input: CreateVisitInput): boolean {
@@ -254,6 +275,7 @@ export class DemoRecordingRepository implements RecordingRepository {
     const recording = this.recordings.get(id);
     const audio = recording?.denoisedAnalysisAudio;
     if (!recording || recording.syncState !== 'uploaded' || !audio || audio.state !== 'ready'
+      || audio.source === 'server'
       || audio.byteLength !== stored.byteLength || audio.mimeType !== stored.mimeType
       || (audio.sha256 !== undefined && audio.sha256 !== stored.sha256)) return undefined;
     recording.denoisedAnalysisAudio = {
@@ -263,9 +285,83 @@ export class DemoRecordingRepository implements RecordingRepository {
     return recording;
   }
 
+  async beginServerDenoise(id: string): Promise<RecordingMetadata | undefined> {
+    const recording = this.recordings.get(id);
+    if (!recording || recording.syncState !== 'uploaded') return undefined;
+    const audio = recording.denoisedAnalysisAudio;
+    if (audio?.state === 'ready' && audio.syncState === 'uploaded' && audio.objectKey && audio.sha256) {
+      return recording;
+    }
+    recording.denoisedAnalysisAudio = {
+      ...(audio ?? {}),
+      state: 'queued',
+      source: 'server',
+      syncState: 'queued',
+      errorCode: undefined,
+      errorMessage: undefined,
+      updatedAt: new Date().toISOString()
+    };
+    return recording;
+  }
+
+  async setServerDenoiseState(
+    id: string,
+    state: DenoisingState,
+    update: ServerDenoiseStateUpdate = {}
+  ): Promise<boolean> {
+    const recording = this.recordings.get(id);
+    if (!recording || recording.syncState !== 'uploaded') return false;
+    const audio = recording.denoisedAnalysisAudio;
+    if (audio?.state === 'ready' && audio.syncState === 'uploaded' && audio.source !== 'server') return false;
+    recording.denoisedAnalysisAudio = {
+      ...(audio ?? {}),
+      state,
+      source: 'server',
+      syncState: state === 'ready' ? 'uploaded' : 'queued',
+      ...(update.errorCode === undefined ? {} : { errorCode: update.errorCode }),
+      ...(update.errorMessage === undefined ? {} : { errorMessage: update.errorMessage }),
+      ...(update.attempts === undefined ? {} : { attempts: update.attempts }),
+      updatedAt: new Date().toISOString()
+    };
+    return true;
+  }
+
+  async completeServerDenoisedAnalysisAudio(
+    id: string,
+    stored: StoredObjectMetadata,
+    metadata: ServerDenoisedAnalysisAudioMetadata
+  ): Promise<RecordingMetadata | undefined> {
+    const recording = this.recordings.get(id);
+    if (!recording || recording.syncState !== 'uploaded') return undefined;
+    const audio = recording.denoisedAnalysisAudio;
+    if (audio?.state === 'ready' && audio.syncState === 'uploaded' && audio.source !== 'server') {
+      return undefined;
+    }
+    recording.denoisedAnalysisAudio = {
+      ...(audio ?? {}),
+      state: 'ready',
+      source: 'server',
+      syncState: 'uploaded',
+      objectKey: stored.objectKey,
+      byteLength: stored.byteLength,
+      mimeType: stored.mimeType,
+      sha256: stored.sha256,
+      sampleRateHz: metadata.sampleRateHz,
+      durationSeconds: metadata.durationSeconds,
+      model: metadata.model,
+      modelVersion: metadata.modelVersion,
+      errorCode: undefined,
+      errorMessage: undefined,
+      updatedAt: new Date().toISOString()
+    };
+    return recording;
+  }
+
   async transitionAnalysisState(id: string, next: AnalysisState): Promise<boolean> {
     const recording = this.recordings.get(id);
-    if (!recording || !allowedAnalysisTransitions[recording.analysisState].includes(next)) return false;
+    if (!recording) return false;
+    if (recording.analysisState === next) return true;
+    if (!allowedAnalysisTransitions[recording.analysisState].includes(next)) return false;
     recording.analysisState = next;
     return true;
   }
@@ -277,14 +373,9 @@ export class DemoRecordingRepository implements RecordingRepository {
     return true;
   }
 
-  async findRecordingsWithoutTranscription(): Promise<string[]> {
+  async findRecordingsWithoutPipelineJob(): Promise<string[]> {
     return Array.from(this.recordings.values())
-      .filter((recording) => recording.syncState === 'uploaded'
-        && recording.denoisedAnalysisAudio?.state === 'ready'
-        && recording.denoisedAnalysisAudio.sampleRateHz === 48_000
-        && Boolean(recording.denoisedAnalysisAudio.durationSeconds)
-        && recording.denoisedAnalysisAudio.syncState === 'uploaded'
-        && Boolean(recording.denoisedAnalysisAudio.objectKey))
+      .filter((recording) => recording.syncState === 'uploaded' && Boolean(recording.objectKey))
       .map(({ id }) => id);
   }
 }
