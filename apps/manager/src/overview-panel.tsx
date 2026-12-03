@@ -1,6 +1,6 @@
 import { hasUploadedAnalysisAudio } from '@itc/domain';
 import type { DemoConversation } from '@itc/demo-data';
-import type { RecordingMetadata, SyncState } from '@itc/domain';
+import type { AnalysisState, RecordingMetadata, SyncState } from '@itc/domain';
 import { ConversationAnalysisReportPanel, type ConversationAnalysisReportState } from './conversation-analysis';
 import './overview-panel.css';
 
@@ -23,6 +23,16 @@ const syncLabels: Record<SyncState, string> = {
   uploading: 'Uploading',
   uploaded: 'Synced',
   error: 'Upload needs attention'
+};
+
+const analysisStateLabels: Record<AnalysisState, string> = {
+  not_started: 'Waiting to prepare audio',
+  preparing: 'Preparing audio',
+  denoising: 'Removing background noise',
+  transcribing: 'Transcribing',
+  analyzing: 'Building sales analysis',
+  ready: 'Transcript ready',
+  error: 'Analysis needs attention'
 };
 
 const conversationAnalysisLabels = {
@@ -186,7 +196,7 @@ export function OverviewPanel({
           <div><strong>{capture.outletName || 'Field recording'}</strong><span>{[capture.representativeId, capture.territoryId].filter(Boolean).join(' · ')}</span></div>
           <time dateTime={capture.startedAt}>{formatDateTime(capture.startedAt)}</time>
           <span className={`overview-sync-state sync-${capture.syncState}`}>{syncLabels[capture.syncState]}</span>
-          <span className={`overview-analysis-state analysis-${capture.analysisState}`}>{capture.analysisState === 'not_started' ? 'Transcript not started' : capture.analysisState === 'ready' ? 'Transcript ready' : capture.analysisState === 'error' ? 'Transcription failed' : capture.analysisState === 'transcribing' ? 'Transcribing' : 'Analyzing audio'}</span>
+          <span className={`overview-analysis-state analysis-${capture.analysisState}`}>{analysisStateLabels[capture.analysisState]}</span>
           {capture.conversationAnalysisState && <span className={`overview-analysis-state conversation-state-${capture.conversationAnalysisState}`}>{!hasUploadedAnalysisAudio(capture) ? 'Sales analysis unavailable' : conversationAnalysisLabels[capture.conversationAnalysisState]}</span>}
         </article>)}
       </div> : captureState === 'unavailable'

@@ -1,12 +1,30 @@
 export type SyncState = 'queued' | 'uploading' | 'uploaded' | 'error';
 export type StorageDriver = 'local' | 's3';
-export type AnalysisState = 'not_started' | 'transcribing' | 'analyzing' | 'ready' | 'error';
+export type AnalysisState =
+  | 'not_started'
+  | 'preparing'
+  | 'denoising'
+  | 'transcribing'
+  | 'analyzing'
+  | 'ready'
+  | 'error';
 export type TranscriptionJobState = 'not_started' | 'queued' | 'processing' | 'completed' | 'failed';
 export type VisitOutcome = 'order_placed' | 'follow_up' | 'no_order' | 'new_outlet' | 'not_stated';
 export type Confidence = 'high' | 'medium' | 'low';
 export type SentimentCue = 'positive' | 'neutral' | 'hesitant' | 'at_risk' | 'unknown';
 export type InsightExplicitness = 'explicit' | 'inferred' | 'uncertain';
-export type DenoisingState = 'not_started' | 'initializing' | 'processing' | 'ready' | 'failed' | 'unsupported' | 'incomplete';
+export type DenoisingState =
+  | 'not_started'
+  | 'queued'
+  | 'initializing'
+  | 'preparing'
+  | 'denoising'
+  | 'processing'
+  | 'ready'
+  | 'failed'
+  | 'unsupported'
+  | 'incomplete';
+export type DenoiseSource = 'device' | 'server';
 export type ConversationAnalysisState = 'not_started' | 'queued' | 'processing' | 'completed' | 'failed';
 export const MAX_TRANSCRIBABLE_RECORDING_SECONDS = 600;
 export type InsightCategory =
@@ -41,6 +59,8 @@ export interface RecordingMetadata {
 /** Metadata for the separately stored DeepFilterNet copy that is eligible for Pyannote. */
 export interface DenoisedAnalysisAudio {
   state: DenoisingState;
+  /** Whether this artifact was produced on the device or by the server pipeline. */
+  source?: DenoiseSource;
   syncState?: SyncState;
   objectKey?: string;
   mimeType?: string;
@@ -51,10 +71,13 @@ export interface DenoisedAnalysisAudio {
   model?: string;
   modelVersion?: string;
   errorCode?: string;
+  errorMessage?: string;
+  attempts?: number;
+  updatedAt?: string;
 }
 
 export type DenoisedAnalysisAudioInput = Pick<DenoisedAnalysisAudio,
-  'state' | 'mimeType' | 'byteLength' | 'sha256' | 'sampleRateHz' | 'durationSeconds' | 'model' | 'modelVersion' | 'errorCode'>;
+  'state' | 'source' | 'mimeType' | 'byteLength' | 'sha256' | 'sampleRateHz' | 'durationSeconds' | 'model' | 'modelVersion' | 'errorCode'>;
 
 export interface TranscriptSegment {
   id: string;
@@ -84,7 +107,7 @@ export interface RecordingTranscript {
   transcriptText?: string;
   turns?: RecordingTranscriptTurn[];
   diarizer?: { model: string; revision?: string };
-  stage?: 'diarizing' | 'transcribing';
+  stage?: 'preparing' | 'denoising' | 'diarizing' | 'transcribing';
   canReprocess?: boolean;
   languageCodes?: string[];
   attempts: number;
@@ -274,4 +297,11 @@ export function hasUploadedAnalysisAudio(recording: RecordingMetadata): boolean 
   return Boolean(audio?.state === 'ready' && audio.syncState === 'uploaded'
     && audio.sampleRateHz === 48_000 && audio.objectKey && audio.sha256
     && audio.durationSeconds && audio.durationSeconds > 0);
+}
+
+/** True while the server is still expected to produce or bind the analysis artifact. */
+export function isAnalysisAudioPending(recording: RecordingMetadata): boolean {
+  return recording.analysisState === 'not_started'
+    || recording.analysisState === 'preparing'
+    || recording.analysisState === 'denoising';
 }

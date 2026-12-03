@@ -93,6 +93,7 @@ function recordingInputMatches(recording: RecordingMetadata, input: CreateRecord
   const inputAudioMatches = !existingAudio && !incomingAudio
     || Boolean(existingAudio && incomingAudio
       && existingAudio.state === incomingAudio.state
+      && existingAudio.source === incomingAudio.source
       && existingAudio.mimeType === incomingAudio.mimeType
       && existingAudio.byteLength === incomingAudio.byteLength
       && (incomingAudio.sha256 === undefined || existingAudio.sha256 === incomingAudio.sha256)
@@ -109,11 +110,13 @@ function recordingInputMatches(recording: RecordingMetadata, input: CreateRecord
 }
 
 const allowedAnalysisTransitions: Record<AnalysisState, readonly AnalysisState[]> = {
-  not_started: ['transcribing'],
+  not_started: ['preparing', 'transcribing'],
+  preparing: ['denoising', 'transcribing', 'error'],
+  denoising: ['transcribing', 'error'],
   transcribing: ['analyzing', 'ready', 'error'],
   analyzing: ['ready', 'error'],
-  ready: ['transcribing'],
-  error: ['transcribing']
+  ready: ['preparing', 'transcribing'],
+  error: ['preparing', 'transcribing', 'analyzing']
 };
 
 /**

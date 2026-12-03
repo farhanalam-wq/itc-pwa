@@ -42,11 +42,13 @@ const syncLabels: Record<SyncState, string> = {
 };
 
 const analysisStateDetails: Record<AnalysisState, { label: string; detail: string }> = {
-  not_started: { label: 'Not started', detail: 'Transcript processing has not started.' },
-  transcribing: { label: 'Transcribing', detail: 'The stored audio is being transcribed.' },
-  analyzing: { label: 'Processing', detail: 'The stored audio is being processed.' },
-  ready: { label: 'Transcript ready', detail: 'Transcript text is available from the uploaded recording.' },
-  error: { label: 'Transcription failed', detail: 'The audio is stored; transcription needs attention.' }
+  not_started: { label: 'Waiting to prepare audio', detail: 'The recording is stored; audio preparation has not started.' },
+  preparing: { label: 'Preparing audio', detail: 'The server is decoding and validating the original recording.' },
+  denoising: { label: 'Removing background noise', detail: 'The server is preparing the denoised analysis copy.' },
+  transcribing: { label: 'Transcribing', detail: 'The denoised audio is being diarized and transcribed.' },
+  analyzing: { label: 'Building sales analysis', detail: 'The transcript is being turned into evidence-linked findings.' },
+  ready: { label: 'Transcript ready', detail: 'Transcript text is available from the prepared analysis audio.' },
+  error: { label: 'Analysis needs attention', detail: 'The audio is stored; analysis needs attention.' }
 };
 
 const conversationAnalysisLabels: Record<ConversationAnalysisState, string> = {

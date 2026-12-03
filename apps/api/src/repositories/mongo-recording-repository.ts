@@ -36,6 +36,7 @@ function recordingMatches(existing: RecordingMetadata, input: CreateRecordingInp
   const inputAudioMatches = !existingAudio && !incomingAudio
     || Boolean(existingAudio && incomingAudio
       && existingAudio.state === incomingAudio.state
+      && existingAudio.source === incomingAudio.source
       && existingAudio.mimeType === incomingAudio.mimeType
       && existingAudio.byteLength === incomingAudio.byteLength
       && (incomingAudio.sha256 === undefined || existingAudio.sha256 === incomingAudio.sha256)
@@ -294,11 +295,13 @@ export class MongoRecordingRepository implements RecordingRepository {
 
   async transitionAnalysisState(id: string, next: AnalysisState): Promise<boolean> {
     const allowedFrom: Record<AnalysisState, AnalysisState[]> = {
-      not_started: [],
-      transcribing: ['not_started', 'error', 'ready'],
-      analyzing: ['transcribing'],
-      ready: ['analyzing', 'transcribing'],
-      error: ['transcribing', 'analyzing']
+      not_started: ['preparing', 'transcribing'],
+      preparing: ['denoising', 'transcribing', 'error'],
+      denoising: ['transcribing', 'error'],
+      transcribing: ['analyzing', 'ready', 'error'],
+      analyzing: ['ready', 'error'],
+      ready: ['preparing', 'transcribing'],
+      error: ['preparing', 'transcribing', 'analyzing']
     };
     const result = await this.recordings.updateOne(
       { id, analysisState: { $in: allowedFrom[next] } },

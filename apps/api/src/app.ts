@@ -69,6 +69,8 @@ const syncStateSchema = t.Union([
 
 const analysisStateSchema = t.Union([
   t.Literal('not_started'),
+  t.Literal('preparing'),
+  t.Literal('denoising'),
   t.Literal('transcribing'),
   t.Literal('analyzing'),
   t.Literal('ready'),
@@ -76,7 +78,8 @@ const analysisStateSchema = t.Union([
 ]);
 
 const denoisingStateSchema = t.Union([
-  t.Literal('not_started'), t.Literal('initializing'), t.Literal('processing'), t.Literal('ready'),
+  t.Literal('not_started'), t.Literal('queued'), t.Literal('initializing'), t.Literal('preparing'),
+  t.Literal('denoising'), t.Literal('processing'), t.Literal('ready'),
   t.Literal('failed'), t.Literal('unsupported'), t.Literal('incomplete')
 ]);
 const conversationAnalysisStateSchema = t.Union([
@@ -84,6 +87,7 @@ const conversationAnalysisStateSchema = t.Union([
 ]);
 const denoisedAnalysisAudioSchema = t.Object({
   state: denoisingStateSchema,
+  source: t.Optional(t.Union([t.Literal('device'), t.Literal('server')])),
   syncState: t.Optional(syncStateSchema),
   objectKey: t.Optional(t.String()),
   mimeType: t.Optional(t.String()),
@@ -93,7 +97,10 @@ const denoisedAnalysisAudioSchema = t.Object({
   durationSeconds: t.Optional(t.Number()),
   model: t.Optional(t.String()),
   modelVersion: t.Optional(t.String()),
-  errorCode: t.Optional(t.String())
+  errorCode: t.Optional(t.String()),
+  errorMessage: t.Optional(t.String()),
+  attempts: t.Optional(t.Number()),
+  updatedAt: t.Optional(t.String())
 });
 
 const errorSchema = t.Object({
@@ -161,7 +168,9 @@ const recordingTranscriptSchema = t.Object({
     overlapsSpeech: t.Boolean()
   }))),
   diarizer: t.Optional(t.Object({ model: t.String(), revision: t.Optional(t.String()) })),
-  stage: t.Optional(t.Union([t.Literal('diarizing'), t.Literal('transcribing')])),
+  stage: t.Optional(t.Union([
+    t.Literal('preparing'), t.Literal('denoising'), t.Literal('diarizing'), t.Literal('transcribing')
+  ])),
   canReprocess: t.Optional(t.Boolean()),
   languageCodes: t.Optional(t.Array(t.String())),
   attempts: t.Number(),
@@ -252,6 +261,7 @@ const createRecordingBody = t.Object({
   byteLength: t.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   denoisedAnalysisAudio: t.Optional(t.Object({
     state: denoisingStateSchema,
+    source: t.Optional(t.Union([t.Literal('device'), t.Literal('server')])),
     mimeType: t.Optional(t.String({ minLength: 1, maxLength: 128 })),
     byteLength: t.Optional(t.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
     sha256: t.Optional(t.String({ pattern: '^[a-f0-9]{64}$' })),
