@@ -317,7 +317,7 @@ function AccountAccessPage({
       <div className="auth-copy">
         <h1 id="auth-title">{pageTitle}</h1>
         <p>{mode === 'setup'
-          ? 'Create the single administrator account that controls this reporting workspace.'
+          ? 'Set up access to this reporting workspace.'
           : mode === 'login'
             ? 'Use your administrator credentials to review field recordings and transcripts.'
             : 'The API could not confirm account status. Check the service connection and try again.'}</p>

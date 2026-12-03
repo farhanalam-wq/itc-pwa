@@ -1,11 +1,11 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Collection, Db, Document } from 'mongodb';
 
-const ADMIN_ID = 'primary';
+const FIRST_ADMIN_ID = 'primary';
 const SESSION_LIFETIME_MS = 12 * 60 * 60 * 1000;
 
 interface AdminDocument extends Document {
-  _id: typeof ADMIN_ID;
+  _id: string;
   email: string;
   displayName: string;
   passwordHash: string;
@@ -15,13 +15,13 @@ interface AdminDocument extends Document {
 
 interface SessionDocument extends Document {
   tokenHash: string;
-  adminId: typeof ADMIN_ID;
+  adminId: string;
   createdAt: Date;
   expiresAt: Date;
 }
 
 export interface AdminIdentity {
-  id: typeof ADMIN_ID;
+  id: string;
   email: string;
   displayName: string;
 }
@@ -41,6 +41,7 @@ export interface AdminSessionResult {
 }
 
 export type AdminAuthFailure = 'admin_exists';
+type AdditionalAdminResult = 'created' | 'email_exists' | 'setup_required';
 
 export interface AdminAuthService {
   getStatus(): Promise<{ adminExists: boolean }>;
@@ -60,7 +61,7 @@ function tokenHash(token: string): string {
 }
 
 function identity(admin: AdminDocument): AdminIdentity {
-  return { id: ADMIN_ID, email: admin.email, displayName: admin.displayName };
+  return { id: admin._id, email: admin.email, displayName: admin.displayName };
 }
 
 export class MongoAdminAuthService implements AdminAuthService {
@@ -84,18 +85,31 @@ export class MongoAdminAuthService implements AdminAuthService {
   }
 
   async getStatus(): Promise<{ adminExists: boolean }> {
-    const adminExists = Boolean(await this.admins.findOne({ _id: ADMIN_ID }, { projection: { _id: 1 } }));
+    const adminExists = Boolean(await this.admins.findOne({}, { projection: { _id: 1 } }));
     return { adminExists };
   }
 
   async bootstrap(input: AdminBootstrapInput): Promise<{ ok: true; value: AdminSessionResult } | { ok: false; reason: AdminAuthFailure }> {
-    if (await this.admins.findOne({ _id: ADMIN_ID }, { projection: { _id: 1 } })) {
+    if ((await this.getStatus()).adminExists) {
       return { ok: false, reason: 'admin_exists' };
     }
 
+    const admin = await this.insertAdmin(FIRST_ADMIN_ID, input);
+    if (!admin) return { ok: false, reason: 'admin_exists' };
+
+    return { ok: true, value: await this.createSession(admin) };
+  }
+
+  async createAdditionalAdmin(input: AdminBootstrapInput): Promise<AdditionalAdminResult> {
+    if (!(await this.getStatus()).adminExists) return 'setup_required';
+
+    return await this.insertAdmin(randomUUID(), input) ? 'created' : 'email_exists';
+  }
+
+  private async insertAdmin(id: string, input: AdminBootstrapInput): Promise<AdminDocument | undefined> {
     const now = new Date();
     const admin: AdminDocument = {
-      _id: ADMIN_ID,
+      _id: id,
       email: normalizeEmail(input.email),
       displayName: input.displayName.trim(),
       passwordHash: await Bun.password.hash(input.password),
@@ -106,15 +120,15 @@ export class MongoAdminAuthService implements AdminAuthService {
     try {
       await this.admins.insertOne(admin);
     } catch (error) {
-      if (isDuplicateKey(error)) return { ok: false, reason: 'admin_exists' };
+      if (isDuplicateKey(error)) return undefined;
       throw error;
     }
 
-    return { ok: true, value: await this.createSession(admin) };
+    return admin;
   }
 
   async login(input: AdminCredentials): Promise<AdminSessionResult | undefined> {
-    const admin = await this.admins.findOne({ _id: ADMIN_ID, email: normalizeEmail(input.email) });
+    const admin = await this.admins.findOne({ email: normalizeEmail(input.email) });
     if (!admin) return undefined;
     let valid = false;
     try {
@@ -129,14 +143,14 @@ export class MongoAdminAuthService implements AdminAuthService {
   async getSession(token: string | undefined): Promise<AdminIdentity | undefined> {
     if (!token || token.length > 256) return undefined;
     const session = await this.sessions.findOne({ tokenHash: tokenHash(token), expiresAt: { $gt: new Date() } });
-    if (!session || session.adminId !== ADMIN_ID) return undefined;
-    const admin = await this.admins.findOne({ _id: ADMIN_ID });
+    if (!session) return undefined;
+    const admin = await this.admins.findOne({ _id: session.adminId });
     return admin ? identity(admin) : undefined;
   }
 
   async logout(token: string | undefined): Promise<void> {
     if (!token || token.length > 256) return;
-    await this.sessions.deleteOne({ tokenHash: tokenHash(token), adminId: ADMIN_ID });
+    await this.sessions.deleteOne({ tokenHash: tokenHash(token) });
   }
 
   private async createSession(admin: AdminDocument): Promise<AdminSessionResult> {
@@ -144,7 +158,7 @@ export class MongoAdminAuthService implements AdminAuthService {
     const now = new Date();
     await this.sessions.insertOne({
       tokenHash: tokenHash(token),
-      adminId: ADMIN_ID,
+      adminId: admin._id,
       createdAt: now,
       expiresAt: new Date(now.getTime() + SESSION_LIFETIME_MS)
     });
