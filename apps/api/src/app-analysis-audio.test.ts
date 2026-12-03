@@ -42,10 +42,14 @@ test('raw upload never queues Pyannote; denoised analysis artifact completion do
         return token === 'test-session' ? { id: 'primary' as const, email: 'manager@example.test', displayName: 'Test Manager' } : undefined;
       }
     } as AdminAuthService;
-    const app = createApp(
-      repository, undefined, undefined, new LocalRecordingStorage(root), objectStorage,
-      adminAuth, transcriptionWorker, {} as TranscriptionJobRepository
-    );
+    const app = createApp({
+      repository,
+      localStorage: new LocalRecordingStorage(root),
+      recordingStorage: objectStorage,
+      adminAuth,
+      transcriptionWorker,
+      transcriptionJobs: {} as TranscriptionJobRepository
+    });
     const visitResponse = await app.handle('/v1/visits', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ id: 'visit-1', consentRecordedAt: '2026-11-22T10:00:00.000Z' })

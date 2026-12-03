@@ -425,22 +425,36 @@ function isAudioPipelineConfigured(): boolean {
   }
 }
 
+export interface CreateAppOptions {
+  repository?: RecordingRepository;
+  uploads?: S3RecordingUploads;
+  transcripts?: ManualTranscriptRepository;
+  localStorage?: LocalRecordingStorage;
+  recordingStorage?: RecordingObjectStorage;
+  adminAuth?: AdminAuthService;
+  transcriptionWorker?: OpenAITranscriptionWorker;
+  transcriptionJobs?: TranscriptionJobRepository;
+  conversationAnalyses?: MongoConversationAnalysisRepository;
+  conversationAnalysisWorker?: ConversationAnalysisWorker;
+}
+
 /**
  * Create the API around a replaceable repository. The default adapter is
  * process-local demo storage: a restart clears visits and recording metadata.
  */
-export function createApp(
-  repository: RecordingRepository = new DemoRecordingRepository(),
-  uploads: S3RecordingUploads = new S3RecordingUploads(),
-  transcripts: ManualTranscriptRepository = new InMemoryManualTranscriptRepository(),
-  localStorage: LocalRecordingStorage = new LocalRecordingStorage(Bun.env.LOCAL_UPLOAD_STAGING_DIR ?? './var/upload-staging'),
-  recordingStorage: RecordingObjectStorage = createRecordingStorage(readStorageConfig()),
-  adminAuth?: AdminAuthService,
-  transcriptionWorker?: OpenAITranscriptionWorker,
-  transcriptionJobs?: TranscriptionJobRepository,
-  conversationAnalyses?: MongoConversationAnalysisRepository,
-  conversationAnalysisWorker?: ConversationAnalysisWorker
-) {
+export function createApp(options: CreateAppOptions = {}) {
+  const {
+    repository = new DemoRecordingRepository(),
+    uploads = new S3RecordingUploads(),
+    transcripts = new InMemoryManualTranscriptRepository(),
+    localStorage = new LocalRecordingStorage(Bun.env.LOCAL_UPLOAD_STAGING_DIR ?? './var/upload-staging'),
+    recordingStorage = createRecordingStorage(readStorageConfig()),
+    adminAuth,
+    transcriptionWorker,
+    transcriptionJobs,
+    conversationAnalyses,
+    conversationAnalysisWorker
+  } = options;
   const managerOrigin = readManagerOrigin();
   const sessionCookieSchema = t.Object({
     itc_admin_session: t.Cookie(t.Optional(t.String()), {

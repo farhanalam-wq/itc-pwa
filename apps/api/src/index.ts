@@ -53,7 +53,15 @@ async function start(): Promise<void> {
     transcriptionJobs,
     new OpenAIConversationAnalyzer()
   );
-  const app = createApp(repository, undefined, undefined, undefined, storage, adminAuth, transcriptionWorker, transcriptionJobs, conversationAnalyses, conversationAnalysisWorker);
+  const app = createApp({
+    repository,
+    recordingStorage: storage,
+    adminAuth,
+    transcriptionWorker,
+    transcriptionJobs,
+    conversationAnalyses,
+    conversationAnalysisWorker
+  });
 
   let draining = false;
   const drainTranscriptionQueue = async () => {
