@@ -36,7 +36,7 @@ SERVER_DENOISE_MAX_ATTEMPTS=5
 SERVER_DENOISE_MAX_INPUT_BYTES=27262976
 ```
 
-`MODAL_DENOISE_URL` must be an HTTPS `*.modal.run` origin with no path, query, or credentials. The API logs whether server denoising is enabled at startup. If the variables are absent, the API still accepts originals and device artifacts; recordings that need a server artifact remain queued instead of being silently sent to pyannote.
+`MODAL_DENOISE_URL` must be an HTTPS `*.modal.run` origin with no path, query, or credentials. The API logs whether server denoising is enabled at startup. If the variables are absent, the API still accepts originals and device artifacts. A recording that needs a server artifact fails with `server_denoise_not_configured` rather than being silently sent to pyannote; the manager shows an audio-preparation failure, and the backfill below resets those recordings once a provider is configured.
 
 Retries use a 30 s, 2 min, 8 min, 30 min backoff, up to `SERVER_DENOISE_MAX_ATTEMPTS`. Permanent input failures (undecodable audio, empty audio, over ten minutes, or an oversized output) stop immediately and surface a terminal manager state.
 
@@ -55,6 +55,6 @@ The script matches either the artifact error code or the queue entry's error cod
 
 ## Local development
 
-Without Modal credentials, leave `SERVER_DENOISE_ENABLED` unset or set it to `false`. New recordings will queue for audio preparation but cannot complete until a provider is configured. To exercise the full server path locally, deploy a staging Modal app and point `MODAL_DENOISE_URL` at it.
+Without Modal credentials, leave `SERVER_DENOISE_ENABLED` unset or set it to `false`. New recordings queue for audio preparation and then fail with `server_denoise_not_configured` until a provider is configured; the original stays playable. After configuring a provider, reset those recordings with `bun run backfill:denoise`. To exercise the full server path locally, deploy a staging Modal app and point `MODAL_DENOISE_URL` at it.
 
 Device denoising remains available for a fast path by setting `VITE_DEVICE_DENOISE=on` for the Field PWA. Keep it off in production until the handset fleet has been qualified; the server path is the reliability contract.
