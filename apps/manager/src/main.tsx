@@ -1,4 +1,4 @@
-import { hasUploadedAnalysisAudio } from '@itc/domain';
+import { hasUploadedAnalysisAudio, isAnalysisAudioPending } from '@itc/domain';
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { ApexOptions } from 'apexcharts';
@@ -58,6 +58,82 @@ const conversationAnalysisLabels: Record<ConversationAnalysisState, string> = {
   completed: 'Sales analysis ready',
   failed: 'Sales analysis failed'
 };
+
+const audioPreparationFailureCodes = new Set([
+  'unsupported_audio_format',
+  'audio_too_large',
+  'empty_audio',
+  'denoised_audio_duration_mismatch',
+  'denoise_output_too_large',
+  'original_audio_unavailable'
+]);
+
+function audioPreparationErrorCode(recording: RecordingMetadata): string | undefined {
+  return recording.denoisedAnalysisAudio?.errorCode;
+}
+
+function isAudioPreparationFailure(recording: RecordingMetadata): boolean {
+  const audio = recording.denoisedAnalysisAudio;
+  if (recording.analysisState !== 'error' || !audio?.errorCode || audio.state === 'ready') return false;
+  const code = audio.errorCode;
+  return code.startsWith('denoise_')
+    || code.startsWith('server_denoise_')
+    || code.startsWith('original_audio_')
+    || audioPreparationFailureCodes.has(code);
+}
+
+function canRetryAudioPreparation(recording: RecordingMetadata): boolean {
+  if (!isAudioPreparationFailure(recording)) return false;
+  const code = audioPreparationErrorCode(recording);
+  if (!code) return false;
+  // These cannot succeed on retry: the original is missing, too long, empty, or
+  // the output exceeds the transport limit. Keep the original playable instead.
+  return !['original_audio_unavailable', 'audio_too_large', 'empty_audio', 'denoise_output_too_large'].includes(code);
+}
+
+function audioPreparationFailureCopy(recording: RecordingMetadata): string {
+  switch (audioPreparationErrorCode(recording)) {
+    case 'audio_too_large':
+      return 'This recording exceeds the 10-minute analysis limit. The original stays playable; record a shorter conversation for analysis.';
+    case 'unsupported_audio_format':
+      return 'The stored audio could not be decoded. The original stays playable.';
+    case 'empty_audio':
+      return 'No usable speech was detected in this recording.';
+    case 'denoised_audio_duration_mismatch':
+      return 'The prepared audio did not match the recording duration.';
+    case 'denoise_output_too_large':
+      return 'The prepared audio exceeded the analysis size limit. Ask the API operator to check the denoising configuration.';
+    case 'original_audio_unavailable':
+      return 'The stored original is unavailable. Re-upload or re-record before analysis.';
+    default:
+      return recording.denoisedAnalysisAudio?.errorMessage
+        ?? 'The server could not prepare the analysis copy. The original stays playable.';
+  }
+}
+
+function analysisStateLabel(recording: RecordingMetadata): string {
+  if (recording.analysisState === 'error') {
+    return isAudioPreparationFailure(recording) ? 'Audio preparation failed' : 'Transcription failed';
+  }
+  return analysisStateDetails[recording.analysisState].label;
+}
+
+function conversationAnalysisStatusLabel(recording: RecordingMetadata): string {
+  if (hasUploadedAnalysisAudio(recording)) {
+    return recording.conversationAnalysisState
+      ? conversationAnalysisLabels[recording.conversationAnalysisState]
+      : conversationAnalysisLabels.not_started;
+  }
+  if (recording.analysisState === 'error') return 'Sales analysis unavailable';
+  if (recording.analysisState === 'transcribing' || recording.analysisState === 'analyzing') {
+    return 'Sales analysis waits for transcript';
+  }
+  return 'Sales analysis waits for audio';
+}
+
+function artifactSourceLabel(recording: RecordingMetadata): string {
+  return recording.denoisedAnalysisAudio?.source === 'device' ? 'Prepared on device' : 'Prepared on server';
+}
 
 const palette = {
   ink: '#18211b',
@@ -385,6 +461,8 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
   const [overviewSourceMode, setOverviewSourceMode] = useState<'real' | 'demo' | 'both'>('both');
   const [selectedCaptureTranscriptId, setSelectedCaptureTranscriptId] = useState<string | null>(null);
   const [captureTranscriptRetrying, setCaptureTranscriptRetrying] = useState<string | null>(null);
+  const [captureAudioRetrying, setCaptureAudioRetrying] = useState<string | null>(null);
+  const [captureAudioRetryError, setCaptureAudioRetryError] = useState<{ id: string; message: string } | null>(null);
   const [manualTranscripts, setManualTranscripts] = useState<ManualTranscriptAnalysis[]>([]);
   const [transcriptApiState, setTranscriptApiState] = useState<CaptureApiState>('loading');
   const [transcriptImportBusy, setTranscriptImportBusy] = useState(false);
@@ -885,12 +963,9 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
   }
 
   function renderCaptureAudioVersion(recording: RecordingMetadata) {
-    const denoisedAvailable = recording.denoisedAnalysisAudio?.state === 'ready'
-      && recording.denoisedAnalysisAudio.syncState === 'uploaded'
-      && recording.denoisedAnalysisAudio.sampleRateHz === 48_000
-      && Boolean(recording.denoisedAnalysisAudio.objectKey
-        && recording.denoisedAnalysisAudio.sha256
-        && recording.denoisedAnalysisAudio.durationSeconds);
+    const denoisedAvailable = hasUploadedAnalysisAudio(recording);
+    const denoisedPending = isAnalysisAudioPending(recording)
+      || ['queued', 'initializing', 'preparing', 'denoising', 'processing'].includes(recording.denoisedAnalysisAudio?.state ?? '');
     if (activeCaptureAudio?.id !== recording.id) return null;
     return <div className="capture-audio-version" role="group" aria-label="Audio version">
       <button type="button" aria-pressed={activeCaptureAudio.artifact === 'original'}
@@ -898,9 +973,15 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
         onClick={() => void loadCaptureAudio(recording.id, 'original')}>Original</button>
       <button type="button" aria-pressed={activeCaptureAudio.artifact === 'denoised'}
         disabled={!denoisedAvailable || captureAudioLoading === recording.id}
-        title={denoisedAvailable ? 'Play denoised analysis audio' : 'Denoised audio is not available'}
+        title={denoisedAvailable ? 'Play denoised analysis audio' : denoisedPending ? 'The denoised copy is being prepared' : 'Denoised audio is not available'}
         onClick={() => { if (activeCaptureAudio.artifact !== 'denoised') void loadCaptureAudio(recording.id, 'denoised'); }}>Denoised</button>
-      <span>{activeCaptureAudio.artifact === 'denoised' ? 'Analysis copy' : denoisedAvailable ? 'Source recording' : 'Denoised copy unavailable'}</span>
+      <span>{activeCaptureAudio.artifact === 'denoised'
+        ? `Analysis copy · ${artifactSourceLabel(recording)}`
+        : denoisedAvailable
+          ? `Source recording · ${artifactSourceLabel(recording)}`
+          : denoisedPending
+            ? 'Denoised copy is being prepared'
+            : 'Denoised copy unavailable'}</span>
     </div>;
   }
 
@@ -927,6 +1008,23 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
       setCaptureTranscriptStates((current) => ({ ...current, [recordingId]: { kind: 'error', message } }));
     } finally {
       setCaptureTranscriptRetrying(null);
+    }
+  }
+
+  async function retryCaptureAnalysisAudio(recordingId: string) {
+    setCaptureAudioRetrying(recordingId);
+    setCaptureAudioRetryError(null);
+    try {
+      const recording = await captureApi.retryRecordingAnalysisAudio(recordingId);
+      setFieldCaptures((current) => current.map((item) => item.id === recordingId ? recording : item));
+      void refreshFieldCaptures();
+    } catch (error) {
+      setCaptureAudioRetryError({
+        id: recordingId,
+        message: error instanceof Error ? error.message : 'Audio preparation could not be retried.'
+      });
+    } finally {
+      setCaptureAudioRetrying(null);
     }
   }
 
@@ -967,18 +1065,32 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
         const stateLabel: Record<RecordingTranscript['state'], string> = {
           not_started: 'Not started',
           queued: 'Queued',
-          processing: transcript.stage === 'diarizing' ? 'Identifying speakers' : 'Transcribing',
+          processing: transcript.stage === 'preparing'
+            ? 'Preparing audio'
+            : transcript.stage === 'denoising'
+              ? 'Removing background noise'
+              : transcript.stage === 'diarizing' ? 'Identifying speakers' : 'Transcribing',
           completed: 'Transcript ready',
           failed: 'Transcription failed'
         };
         return <>
           <div className="capture-transcript-status-row"><span className={`capture-transcript-status state-${transcript.state}`}>{stateLabel[transcript.state]}</span>{transcript.state === 'completed' && transcript.languageCodes?.length ? <span>Language: {transcript.languageCodes.join(', ')}</span> : null}</div>
           {transcript.state === 'queued' && <p className="capture-transcript-message" role="status">The stored audio is waiting in the transcription queue.</p>}
-          {transcript.state === 'processing' && <p className="capture-transcript-message" role="status">{transcript.stage === 'diarizing' ? 'Finding when each speaker talks.' : 'Converting the recorded audio to text.'}</p>}
-          {transcript.state === 'not_started' && <p className="capture-transcript-message" role="status">{!hasUploadedAnalysisAudio(recording) ? 'Transcription is waiting for a complete denoised audio copy. Syncing the original alone does not start transcription.' : 'Transcription is waiting to be queued.'}</p>}
-          {transcript.state === 'failed' && <div className="capture-transcript-message" role="alert"><p>{transcript.errorMessage ?? 'The recording could not be transcribed.'}</p>{transcript.retryable
-            ? <button className="transcript-action" type="button" onClick={() => void retryCaptureTranscript(recordingId)} disabled={captureTranscriptRetrying === recordingId}>{captureTranscriptRetrying === recordingId ? 'Retrying…' : 'Retry transcription'}</button>
-            : <small>Ask the API operator to check the transcription configuration or recording format.</small>}</div>}
+          {transcript.state === 'processing' && <p className="capture-transcript-message" role="status">{transcript.stage === 'preparing'
+            ? 'The server is decoding and validating the original recording.'
+            : transcript.stage === 'denoising'
+              ? 'The server is preparing the denoised analysis copy.'
+              : transcript.stage === 'diarizing' ? 'Finding when each speaker talks.' : 'Converting the recorded audio to text.'}</p>}
+          {transcript.state === 'not_started' && <p className="capture-transcript-message" role="status">{isAnalysisAudioPending(recording)
+            ? 'The server is preparing the analysis copy. Transcription starts automatically when it is ready.'
+            : 'Transcription is waiting to be queued.'}</p>}
+          {transcript.state === 'failed' && <div className="capture-transcript-message" role="alert"><p>{transcript.errorMessage ?? 'The recording could not be transcribed.'}</p>{isAudioPreparationFailure(recording)
+            ? canRetryAudioPreparation(recording)
+              ? <button className="transcript-action" type="button" onClick={() => void retryCaptureAnalysisAudio(recordingId)} disabled={captureAudioRetrying === recordingId}>{captureAudioRetrying === recordingId ? 'Retrying…' : 'Retry audio preparation'}</button>
+              : <small>The original recording stays playable. Audio preparation cannot be retried for this recording.</small>
+            : transcript.retryable
+              ? <button className="transcript-action" type="button" onClick={() => void retryCaptureTranscript(recordingId)} disabled={captureTranscriptRetrying === recordingId}>{captureTranscriptRetrying === recordingId ? 'Retrying…' : 'Retry transcription'}</button>
+              : <small>Ask the API operator to check the transcription configuration or recording format.</small>}</div>}
           {transcript.state !== 'completed' && transcript.transcriptText?.trim() && <div className="capture-previous-transcript">
             <strong>Previous transcript</strong>
             <p className="capture-transcript-text" dir="auto">{transcript.transcriptText}</p>
@@ -1017,6 +1129,15 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
         </>;
       })()}
     </section>
+    {isAudioPreparationFailure(recording) && <section className="capture-audio-preparation" role="alert">
+      <strong>Audio preparation failed</strong>
+      <p>{audioPreparationFailureCopy(recording)}</p>
+      {canRetryAudioPreparation(recording) && <button className="transcript-action" type="button"
+        onClick={() => void retryCaptureAnalysisAudio(recordingId)} disabled={captureAudioRetrying === recordingId}>
+        {captureAudioRetrying === recordingId ? 'Retrying…' : 'Retry audio preparation'}
+      </button>}
+      {captureAudioRetryError?.id === recordingId && <p className="capture-transcript-message" role="alert">{captureAudioRetryError.message}</p>}
+    </section>}
     <ConversationAnalysisPanel
       recording={recording}
       state={analysisState}
@@ -1069,7 +1190,7 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
         <div className="live-capture-identity"><strong>{recording.outletName || 'Field recording'}</strong><span>{[recording.representativeId, recording.territoryId].filter(Boolean).join(' · ')}</span></div>
         <div className="live-capture-meta"><time dateTime={recording.startedAt}>{formatDateTime(recording.startedAt)}</time><span>{formatDuration(Math.round(recording.durationSeconds))}</span><span>{syncLabels[recording.syncState]}</span></div>
         {recording.syncState === 'uploaded'
-          ? <div className="live-capture-actions"><span className={`capture-compact-status analysis-${recording.analysisState}`}>{analysisStateDetails[recording.analysisState].label}</span>{recording.conversationAnalysisState && <span className={`capture-compact-status conversation-state-${recording.conversationAnalysisState}`}>{!hasUploadedAnalysisAudio(recording) ? 'Sales analysis unavailable' : conversationAnalysisLabels[recording.conversationAnalysisState]}</span>}<button className="live-audio-button" type="button" onClick={() => void toggleCaptureAudio(recording.id)} disabled={captureAudioLoading === recording.id}>{captureAudioLoading === recording.id ? 'Loading…' : activeCaptureAudio?.id === recording.id ? 'Close audio' : 'Listen to audio'}</button><button className="live-transcript-button" type="button" aria-expanded={selectedCaptureTranscriptId === recording.id} aria-controls={`recording-transcript-${recording.id}`} onClick={() => toggleCaptureTranscript(recording.id)}>{selectedCaptureTranscriptId === recording.id ? 'Hide transcript' : hasCompletedCaptureTranscript(recording.id) ? 'View transcript' : 'Transcript status'}</button></div>
+          ? <div className="live-capture-actions"><span className={`capture-compact-status analysis-${recording.analysisState}`}>{analysisStateLabel(recording)}</span><span className={`capture-compact-status conversation-state-${recording.conversationAnalysisState ?? 'not_started'}`}>{conversationAnalysisStatusLabel(recording)}</span><button className="live-audio-button" type="button" onClick={() => void toggleCaptureAudio(recording.id)} disabled={captureAudioLoading === recording.id}>{captureAudioLoading === recording.id ? 'Loading…' : activeCaptureAudio?.id === recording.id ? 'Close audio' : 'Listen to audio'}</button><button className="live-transcript-button" type="button" aria-expanded={selectedCaptureTranscriptId === recording.id} aria-controls={`recording-transcript-${recording.id}`} onClick={() => toggleCaptureTranscript(recording.id)}>{selectedCaptureTranscriptId === recording.id ? 'Hide transcript' : hasCompletedCaptureTranscript(recording.id) ? 'View transcript' : 'Transcript status'}</button></div>
           : <span className={`live-upload-state sync-${recording.syncState}`}>{recording.syncState === 'queued' ? 'Waiting for upload' : recording.syncState === 'uploading' ? 'Uploading' : 'Upload needs attention'}</span>}
         {activeCaptureAudio?.id === recording.id && <>{renderCaptureAudioVersion(recording)}<audio key={`${recording.id}-${activeCaptureAudio.artifact}`} ref={capturePlayer} className="live-capture-player" controls preload="metadata" onLoadedMetadata={(event) => applyCaptureSeek(recording.id, event.currentTarget)} src={activeCaptureAudio.url} aria-label={`${activeCaptureAudio.artifact === 'denoised' ? 'Denoised analysis audio' : 'Original audio'} for ${recording.outletName || 'field recording'}, ${formatDateTime(recording.startedAt)}`}/></>}
         <div id={`recording-transcript-${recording.id}`} className="live-transcript-slot" hidden={selectedCaptureTranscriptId !== recording.id}>{renderCaptureTranscript(recording.id)}</div>
@@ -1326,7 +1447,7 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
                   <td className="capture-wide-column"><time dateTime={recording.startedAt}>{recorded}</time></td>
                   <td className="capture-wide-column">{formatDuration(Math.round(recording.durationSeconds))}</td>
                   <td className="capture-wide-column">{syncLabels[recording.syncState]}</td>
-                  <td><span className={`capture-compact-status analysis-${recording.analysisState}`}>{analysisStateDetails[recording.analysisState].label}</span>{recording.conversationAnalysisState && <small className={`capture-analysis-substate conversation-state-${recording.conversationAnalysisState}`}>{!hasUploadedAnalysisAudio(recording) ? 'Sales analysis unavailable' : conversationAnalysisLabels[recording.conversationAnalysisState]}</small>}</td>
+                  <td><span className={`capture-compact-status analysis-${recording.analysisState}`}>{analysisStateLabel(recording)}</span><small className={`capture-analysis-substate conversation-state-${recording.conversationAnalysisState ?? 'not_started'}`}>{conversationAnalysisStatusLabel(recording)}</small></td>
                   <td>
                     <div className="capture-table-actions">
                       <button className="icon-button" type="button" title={audioAction}

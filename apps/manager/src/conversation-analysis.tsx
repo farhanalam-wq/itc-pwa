@@ -1,4 +1,4 @@
-import { hasUploadedAnalysisAudio } from '@itc/domain';
+import { hasUploadedAnalysisAudio, isAnalysisAudioPending } from '@itc/domain';
 import type {
   ConversationAnalysisReport,
   InsightEvidence,
@@ -48,13 +48,16 @@ const intentLabels: Record<OrderIntent, string> = {
 };
 
 const denoisingLabels = {
-  not_started: 'Noise cleanup has not started.',
+  not_started: 'Audio preparation has not started.',
+  queued: 'Audio preparation is queued.',
   initializing: 'Noise cleanup is starting.',
+  preparing: 'The server is decoding and validating the original recording.',
+  denoising: 'The server is preparing the denoised analysis copy.',
   processing: 'Noise cleanup is in progress.',
   ready: 'Denoised audio is ready for analysis.',
-  failed: 'Noise cleanup failed. Raw audio was retained; it is not sent for diarization.',
-  unsupported: 'This device could not run noise cleanup. Raw audio was retained; it is not sent for diarization.',
-  incomplete: 'Noise cleanup did not finish. Raw audio was retained; it is not sent for diarization.'
+  failed: 'Audio preparation failed. The original recording was retained and stays playable.',
+  unsupported: 'This device could not run noise cleanup. The server will prepare the analysis copy instead.',
+  incomplete: 'Device noise cleanup did not finish. The server will prepare the analysis copy instead.'
 } as const;
 
 function formatCount(value: number): string {
@@ -141,6 +144,17 @@ function SignalDetails({
 
 function EmptyAnalysisExplanation({ recording }: { recording: RecordingMetadata }) {
   const denoising = recording.denoisedAnalysisAudio;
+  if (isAnalysisAudioPending(recording)) {
+    return <p className="conversation-analysis-message">{denoising && denoising.state !== 'not_started' && denoising.state !== 'ready'
+      ? denoisingLabels[denoising.state]
+      : 'The server is preparing the analysis copy. Sales analysis starts automatically when it is ready.'}</p>;
+  }
+  if (recording.analysisState === 'transcribing' || recording.analysisState === 'analyzing') {
+    return <p className="conversation-analysis-message" role="status">Sales analysis waits for the transcript to finish.</p>;
+  }
+  if (recording.analysisState === 'error') {
+    return <p className="conversation-analysis-message" role="status">Audio preparation or transcription failed. The original recording remains available.</p>;
+  }
   if (denoising && denoising.state !== 'ready') {
     return <p className="conversation-analysis-message">{denoisingLabels[denoising.state]}</p>;
   }

@@ -286,6 +286,10 @@ tbody td { color: #59675e; font-variant-numeric: tabular-nums; }
 .capture-transcript-loading i { width: 7px; height: 7px; border-radius: 50%; background: #668473; animation: transcript-pulse 1.2s ease-in-out infinite alternate; }
 .capture-transcript-provenance { display: block; margin-top: 9px; }
 .capture-transcript-refresh-error { margin: 8px 0 0; color: #8c3e2c; font-size: 10px; }
+.capture-audio-preparation { margin-top: 10px; padding: 10px 12px; border-left: 3px solid #a65d17; border-radius: 3px; background: #fbf6ee; }
+.capture-audio-preparation strong { display: block; color: #74440f; font-size: 11px; font-weight: 680; }
+.capture-audio-preparation p { margin: 5px 0 0; color: #5e4a2e; font-size: 11px; line-height: 1.5; }
+.capture-audio-preparation .transcript-action { margin-top: 8px; }
 @keyframes transcript-pulse { to { opacity: .35; } }
 .live-capture-empty, .live-capture-error { margin: 4px 0 6px; color: #66736a; font-size: 10px; line-height: 1.45; }
 .live-capture-error { color: #8c3e2c; }

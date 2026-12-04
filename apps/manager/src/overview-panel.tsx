@@ -1,4 +1,4 @@
-import { hasUploadedAnalysisAudio } from '@itc/domain';
+import { hasUploadedAnalysisAudio, isAnalysisAudioPending } from '@itc/domain';
 import type { DemoConversation } from '@itc/demo-data';
 import type { AnalysisState, RecordingMetadata, SyncState } from '@itc/domain';
 import { ConversationAnalysisReportPanel, type ConversationAnalysisReportState } from './conversation-analysis';
@@ -42,6 +42,17 @@ const conversationAnalysisLabels = {
   completed: 'Sales analysis ready',
   failed: 'Sales analysis failed'
 } as const;
+
+function conversationAnalysisStatusLabel(capture: RecordingMetadata): string {
+  if (hasUploadedAnalysisAudio(capture)) {
+    return capture.conversationAnalysisState
+      ? conversationAnalysisLabels[capture.conversationAnalysisState]
+      : conversationAnalysisLabels.not_started;
+  }
+  if (capture.analysisState === 'error') return 'Sales analysis unavailable';
+  if (isAnalysisAudioPending(capture)) return 'Sales analysis waits for audio';
+  return 'Sales analysis waits for transcript';
+}
 
 function formatCount(value: number): string {
   return new Intl.NumberFormat('en-IN').format(value);
@@ -197,7 +208,7 @@ export function OverviewPanel({
           <time dateTime={capture.startedAt}>{formatDateTime(capture.startedAt)}</time>
           <span className={`overview-sync-state sync-${capture.syncState}`}>{syncLabels[capture.syncState]}</span>
           <span className={`overview-analysis-state analysis-${capture.analysisState}`}>{analysisStateLabels[capture.analysisState]}</span>
-          {capture.conversationAnalysisState && <span className={`overview-analysis-state conversation-state-${capture.conversationAnalysisState}`}>{!hasUploadedAnalysisAudio(capture) ? 'Sales analysis unavailable' : conversationAnalysisLabels[capture.conversationAnalysisState]}</span>}
+          <span className={`overview-analysis-state conversation-state-${capture.conversationAnalysisState ?? 'not_started'}`}>{conversationAnalysisStatusLabel(capture)}</span>
         </article>)}
       </div> : captureState === 'unavailable'
         ? <p className="overview-empty" role="status">The capture API is unavailable. Start or refresh the API to check device sync status.</p>
