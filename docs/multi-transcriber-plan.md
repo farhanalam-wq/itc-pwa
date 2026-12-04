@@ -1,10 +1,16 @@
 # Multi-transcriber implementation plan
 
-**Status** · Proposed, 2026-12-04
+**Status** · Flagged implementation available, staging pilot pending, 2026-12-04
 
 Add **Compare transcriptions** to the Manager’s recording review. An administrator can run the current OpenAI file transcriber, OpenAI Realtime transcription, and Gemini Live transcription on a single finalized recording. One audio player and a shared speaker timeline let reviewers hear the source while comparing the three results. Start with selected recordings so the team can measure accuracy, latency, and cost before deciding whether to run comparisons automatically.
 
 The first release uses server-side replay of stored audio. Field capture and offline upload stay on their current path. The existing transcript continues to feed sales analysis, including its evidence links and confirmed-order rules. Comparison results are available for review as soon as each provider finishes.
+
+### Current implementation
+
+`TRANSCRIPTION_COMPARISONS_ENABLED=1` enables the on-demand worker and start action. `GEMINI_API_KEY` adds Gemini Live to the available models. The implementation uses one renewable MongoDB lease per comparison, with the provider runs and bounded clip results in the same document. It runs providers serially and opens an isolated streaming session per clip. Managers can retry a failed provider manually, and the worker resumes after a process interruption from saved clip results. Per-provider scheduling, automatic backoff, and streaming-session reuse are follow-up work if pilot latency or rate limits warrant them.
+
+The OpenAI File and Realtime runs returned matching text for one synthetic phrase using the same worker and an isolated MongoDB. Gemini setup, final-event handling, and cancellation passed local tests. Live Gemini, deployment-image validation, and accuracy measurements on reviewable field recordings remain pending. [Smoke commands and pilot scoring](../apps/api/evaluation/README.md#multi-transcriber-pilot)
 
 ## Providers and SDKs
 
