@@ -332,8 +332,9 @@ export class MongoRecordingRepository implements RecordingRepository {
       {
         id,
         syncState: 'uploaded',
+        // Never clobber a complete device artifact that landed while preparing.
         $or: [
-          { 'denoisedAnalysisAudio.source': { $ne: 'server' } },
+          { 'denoisedAnalysisAudio.source': 'server' },
           { 'denoisedAnalysisAudio.state': { $ne: 'ready' } },
           { 'denoisedAnalysisAudio.syncState': { $ne: 'uploaded' } }
         ]
@@ -367,8 +368,9 @@ export class MongoRecordingRepository implements RecordingRepository {
       {
         id,
         syncState: 'uploaded',
+        // Preserve a complete device artifact; only refresh our own server copy.
         $or: [
-          { 'denoisedAnalysisAudio.source': { $ne: 'server' } },
+          { 'denoisedAnalysisAudio.source': 'server' },
           { 'denoisedAnalysisAudio.state': { $ne: 'ready' } },
           { 'denoisedAnalysisAudio.syncState': { $ne: 'uploaded' } }
         ]

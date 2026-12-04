@@ -6,6 +6,8 @@ import { createMongoTranscriptionRepository } from './repositories/mongo-transcr
 import { createMongoConversationAnalysisRepository } from './repositories/mongo-conversation-analysis-repository';
 import { DiarizedTranscriptionPipeline } from './services/diarized-transcription';
 import { ModalDiarizationClient, readModalDiarizationConfig } from './services/modal-diarization';
+import { ModalDenoiseClient } from './services/modal-denoise';
+import { DisabledDenoiseProvider, readDenoiseConfig } from './services/denoise';
 import { OpenAITranscriptionWorker } from './services/openai-transcription-worker';
 import { ConversationAnalysisWorker } from './services/conversation-analysis-worker';
 import { OpenAIConversationAnalyzer } from './services/openai-conversation-analysis';
@@ -40,12 +42,21 @@ async function start(): Promise<void> {
   });
   await adminAuth.initialize();
   const storage = createRecordingStorage(readStorageConfig());
+  const denoiseConfig = readDenoiseConfig();
+  const denoise = denoiseConfig ? new ModalDenoiseClient(denoiseConfig) : new DisabledDenoiseProvider();
+  if (!denoiseConfig) {
+    console.warn('Server denoising is not configured; only device-produced analysis audio can be transcribed.');
+  }
   const transcriptionWorker = new OpenAITranscriptionWorker(
     transcriptionJobs,
     repository,
     storage,
     new OpenAIAudioTranscriptionProvider(),
-    diarized
+    diarized,
+    {
+      denoise,
+      maxDenoiseAttempts: denoiseConfig?.maxAttempts ?? 5
+    }
   );
   const conversationAnalysisWorker = new ConversationAnalysisWorker(
     conversationAnalyses,

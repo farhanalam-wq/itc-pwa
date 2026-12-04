@@ -33,6 +33,7 @@ export type TranscriptionFailureCode =
   | 'empty_audio'
   | 'provider_rejected_audio'
   | 'provider_unavailable'
+  | 'analysis_audio_binding_missing'
   | 'transcription_failed';
 
 export class AudioTranscriptionError extends Error {

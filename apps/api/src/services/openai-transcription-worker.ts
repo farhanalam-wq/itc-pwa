@@ -8,45 +8,83 @@ import {
 } from './openai-transcription';
 import type { DiarizedTranscriptionPipeline } from './diarized-transcription';
 import type { RecordingObjectStorage } from './storage/recording-storage';
+import {
+  DENOISE_MODEL,
+  DenoiseError,
+  type DenoiseProvider,
+  type DenoiseResult,
+  type PreparedDenoiseInput
+} from './denoise';
+import { prepareOriginalForDenoise } from './denoise-audio';
 
 export type TranscriptionRunResult =
   | { state: 'completed'; job: TranscriptionJob }
   | { state: 'failed'; job: TranscriptionJob }
+  | { state: 'retrying'; job: TranscriptionJob }
   | { state: 'busy'; job: TranscriptionJob }
   | { state: 'not_ready'; job?: TranscriptionJob };
 
+export interface TranscriptionWorkerOptions {
+  denoise: DenoiseProvider;
+  maxDenoiseAttempts?: number;
+  prepareDenoiseInput?: (input: { bytes: Uint8Array; mimeType: string }, signal: AbortSignal) => Promise<{
+    bytes: Uint8Array<ArrayBuffer>;
+    mimeType: string;
+    durationSeconds: number;
+    sha256: string;
+  }>;
+  now?: () => number;
+}
+
+const RETRY_DELAYS_MS = [30_000, 120_000, 480_000, 1_800_000];
+
+function retryDelayMs(attempts: number): number {
+  return RETRY_DELAYS_MS[Math.min(Math.max(0, attempts - 1), RETRY_DELAYS_MS.length - 1)]!;
+}
+
 /**
- * Coordinates durable queue state, configured audio storage, and the provider.
- * Call `runNext` at startup and after queueing a completed recording. A stale
- * processing lease is reclaimable after a process restart.
+ * Coordinates durable queue state, configured audio storage, optional
+ * server-side denoising, and the provider. Call `runNext` at startup and after
+ * queueing a completed recording. A stale processing lease is reclaimable
+ * after a process restart.
  */
 export class OpenAITranscriptionWorker {
+  private readonly denoise: DenoiseProvider;
+  private readonly maxDenoiseAttempts: number;
+  private readonly prepareDenoiseInput: NonNullable<TranscriptionWorkerOptions['prepareDenoiseInput']>;
+  private readonly now: () => number;
+
   constructor(
     private readonly jobs: TranscriptionJobRepository,
     private readonly recordings: RecordingRepository,
     private readonly storage: RecordingObjectStorage,
     private readonly provider: AudioTranscriptionProvider,
-    private readonly diarized: DiarizedTranscriptionPipeline
-  ) {}
+    private readonly diarized: DiarizedTranscriptionPipeline,
+    options: TranscriptionWorkerOptions
+  ) {
+    this.denoise = options.denoise;
+    this.maxDenoiseAttempts = options.maxDenoiseAttempts ?? 5;
+    this.prepareDenoiseInput = options.prepareDenoiseInput ?? prepareOriginalForDenoise;
+    this.now = options.now ?? Date.now;
+  }
 
   async enqueue(recordingId: string): Promise<TranscriptionJob> {
     const recording = await this.recordings.getRecording(recordingId);
-    const audio = recording?.denoisedAnalysisAudio;
-    if (!recording || recording.syncState !== 'uploaded' || !recording.objectKey
-      || audio?.state !== 'ready' || audio.sampleRateHz !== 48_000 || audio.syncState !== 'uploaded'
-      || !audio.objectKey || !audio.sha256 || !audio.mimeType || !audio.durationSeconds) {
-      throw new Error('Only a durably uploaded recording with a denoised analysis audio artifact can be queued for transcription.');
+    if (!recording || recording.syncState !== 'uploaded' || !recording.objectKey) {
+      throw new Error('Only a durably uploaded recording can be queued for audio analysis.');
     }
-    const artifact = { objectKey: audio.objectKey, sha256: audio.sha256 };
+    const audio = this.usableArtifact(recording);
+    const artifact = audio ? { objectKey: audio.objectKey, sha256: audio.sha256 } : undefined;
     const job = await this.jobs.enqueue(recordingId, OPENAI_TRANSCRIPTION_MODEL, 'diarized', artifact);
     // A deletion may finish while a transcript request is queueing work.
     const latest = await this.recordings.getRecording(recordingId);
     if (!latest) {
       await this.jobs.delete(recordingId);
-      throw new Error('The recording was deleted before transcription could be queued.');
+      throw new Error('The recording was deleted before audio analysis could be queued.');
     }
-    if (latest.denoisedAnalysisAudio?.objectKey !== artifact.objectKey || latest.denoisedAnalysisAudio.sha256 !== artifact.sha256) {
-      throw new Error('The denoised analysis audio changed before transcription could be queued.');
+    if (artifact && (latest.denoisedAnalysisAudio?.objectKey !== artifact.objectKey
+      || latest.denoisedAnalysisAudio.sha256 !== artifact.sha256)) {
+      throw new Error('The denoised analysis audio changed before audio analysis could be queued.');
     }
     return job;
   }
@@ -60,6 +98,7 @@ export class OpenAITranscriptionWorker {
     }
 
     const controller = new AbortController();
+    let stage: TranscriptionJob['stage'] = job.stage ?? 'preparing';
     const renew = async (
       update: Parameters<TranscriptionJobRepository['checkpoint']>[2] = {}
     ) => {
@@ -68,6 +107,7 @@ export class OpenAITranscriptionWorker {
         controller.abort(new Error('The transcription lease was lost.'));
         controller.signal.throwIfAborted();
       }
+      if (update.stage) stage = update.stage;
     };
     let renewing = false;
     const heartbeat = setInterval(() => {
@@ -79,14 +119,12 @@ export class OpenAITranscriptionWorker {
 
     try {
       const recording = await this.recordings.getRecording(job.recordingId);
-      if (!this.isStored(recording) || !this.isDenoisedStored(recording)
-        || job.analysisAudioObjectKey !== recording.denoisedAnalysisAudio.objectKey
-        || job.analysisAudioSha256 !== recording.denoisedAnalysisAudio.sha256) {
+      if (!this.isStored(recording)) {
         const failed = await this.jobs.markFailed({
           recordingId: job.recordingId,
           attempt: job.attempts,
-          errorCode: 'denoised_audio_unavailable',
-          errorMessage: 'The bound denoised analysis audio is unavailable or has changed. Pyannote did not receive the original recording.',
+          errorCode: 'original_audio_unavailable',
+          errorMessage: 'The stored original recording is unavailable. Re-upload or re-record before analysis.',
           retryable: false
         });
         if (!failed) return { state: 'not_ready' };
@@ -94,17 +132,91 @@ export class OpenAITranscriptionWorker {
         return { state: 'failed', job: failed };
       }
 
-      if (recording.analysisState === 'not_started' || recording.analysisState === 'error' || recording.analysisState === 'ready') {
-        await this.recordings.transitionAnalysisState(recording.id, 'transcribing');
+      let artifact = this.usableArtifact(recording);
+      if (!artifact) {
+        const begun = await this.recordings.beginServerDenoise(recording.id);
+        const landed = begun ? this.usableArtifact(begun) : undefined;
+        if (landed) {
+          artifact = landed;
+          await renew({
+            analysisAudioSource: landed.source,
+            analysisAudioObjectKey: landed.objectKey,
+            analysisAudioSha256: landed.sha256
+          });
+        } else {
+          await this.recordings.transitionAnalysisState(recording.id, 'preparing');
+          await this.recordings.setServerDenoiseState(recording.id, 'preparing', { attempts: job.attempts });
+          await renew({ stage: 'preparing', analysisAudioSource: 'server' });
+
+          const originalBytes = await this.storage.readFinal(recording.objectKey, recording.storageDriver);
+          const prepared = await this.prepareDenoiseInput(
+            { bytes: originalBytes, mimeType: recording.mimeType },
+            controller.signal
+          );
+          controller.signal.throwIfAborted();
+
+          await this.recordings.transitionAnalysisState(recording.id, 'denoising');
+          await this.recordings.setServerDenoiseState(recording.id, 'denoising', { attempts: job.attempts });
+          await renew({
+            stage: 'denoising',
+            analysisAudioSource: 'server',
+            denoiseModel: DENOISE_MODEL,
+            denoiseStartedAt: new Date(this.now()).toISOString()
+          });
+
+          const denoised = await this.denoise.run({
+            ...prepared,
+            recordingId: recording.id
+          } satisfies PreparedDenoiseInput, {
+            resumeJobId: job.denoiseJobId,
+            onJobId: async (denoiseJobId) => {
+              await renew({ stage: 'denoising', denoiseJobId });
+            },
+            signal: controller.signal
+          });
+          controller.signal.throwIfAborted();
+
+          // A device artifact may finish while Modal is working. Never overwrite it.
+          const latest = await this.recordings.getRecording(recording.id);
+          const deviceArtifact = latest ? this.usableArtifact(latest) : undefined;
+          if (deviceArtifact) {
+            artifact = deviceArtifact;
+            await renew({
+              analysisAudioSource: deviceArtifact.source,
+              analysisAudioObjectKey: deviceArtifact.objectKey,
+              analysisAudioSha256: deviceArtifact.sha256
+            });
+          } else {
+            artifact = await this.storeServerArtifact(recording, denoised, renew);
+          }
+        }
+      } else if (job.analysisAudioObjectKey !== artifact.objectKey || job.analysisAudioSha256 !== artifact.sha256) {
+        await renew({
+          analysisAudioSource: artifact.source,
+          analysisAudioObjectKey: artifact.objectKey,
+          analysisAudioSha256: artifact.sha256
+        });
       }
-      const analysisAudio = recording.denoisedAnalysisAudio;
-      const bytes = await this.storage.readFinal(analysisAudio.objectKey, recording.storageDriver);
-      await renew();
-      // All jobs, including legacy jobs without a stored mode, must obtain their
-      // speaker timeline from pyannote through Modal before OpenAI transcribes clips.
+
+      const bound = await this.jobs.get(recording.id);
+      if (!bound?.analysisAudioObjectKey || !bound.analysisAudioSha256) {
+        throw new AudioTranscriptionError(
+          'analysis_audio_binding_missing',
+          'The analysis audio artifact could not be bound to this job.',
+          true
+        );
+      }
+      const bytes = await this.storage.readFinal(bound.analysisAudioObjectKey, recording.storageDriver);
+      await this.recordings.transitionAnalysisState(recording.id, 'transcribing');
+      stage = 'diarizing';
       const result = await this.diarized.transcribe({
-        job, bytes, mimeType: analysisAudio.mimeType ?? recording.mimeType, expectedDurationSeconds: analysisAudio.durationSeconds, provider: this.provider, signal: controller.signal,
-        checkpoint: (stage, diarization) => renew({stage, diarization})
+        job: bound,
+        bytes,
+        mimeType: artifact.mimeType,
+        expectedDurationSeconds: artifact.durationSeconds,
+        provider: this.provider,
+        signal: controller.signal,
+        checkpoint: (nextStage, diarization) => renew({ stage: nextStage, diarization })
       });
       controller.signal.throwIfAborted();
       const completed = await this.jobs.markCompleted({
@@ -121,11 +233,31 @@ export class OpenAITranscriptionWorker {
       return { state: 'completed', job: completed };
     } catch (error) {
       if (controller.signal.aborted) return { state: 'not_ready' };
-      const normalized = error instanceof AudioTranscriptionError
+
+      if (error instanceof DenoiseError && error.retryable && job.attempts < this.maxDenoiseAttempts) {
+        const nextAttemptAt = new Date(this.now() + retryDelayMs(job.attempts));
+        const retrying = await this.jobs.scheduleRetry({
+          recordingId: job.recordingId,
+          attempt: job.attempts,
+          errorCode: error.code,
+          errorMessage: error.message,
+          stage,
+          nextAttemptAt
+        });
+        if (!retrying) return { state: 'not_ready' };
+        await this.recordings.setServerDenoiseState(job.recordingId, 'queued', {
+          errorCode: error.code,
+          errorMessage: error.message,
+          attempts: job.attempts
+        });
+        return { state: 'retrying', job: retrying };
+      }
+
+      const normalized = error instanceof AudioTranscriptionError || error instanceof DenoiseError
         ? error
         : new AudioTranscriptionError(
           'transcription_failed',
-          'Transcription could not be completed. The stored recording remains available for retry.',
+          'Audio analysis could not be completed. The stored recording remains available for retry.',
           true
         );
       const failed = await this.jobs.markFailed({
@@ -136,6 +268,13 @@ export class OpenAITranscriptionWorker {
         retryable: normalized.retryable
       });
       if (!failed) return { state: 'not_ready' };
+      if (stage === 'preparing' || stage === 'denoising') {
+        await this.recordings.setServerDenoiseState(job.recordingId, 'failed', {
+          errorCode: normalized.code,
+          errorMessage: normalized.message,
+          attempts: job.attempts
+        });
+      }
       await this.recordings.transitionAnalysisState(job.recordingId, 'error');
       return { state: 'failed', job: failed };
     } finally {
@@ -143,15 +282,66 @@ export class OpenAITranscriptionWorker {
     }
   }
 
+  private async storeServerArtifact(
+    recording: RecordingMetadata & { objectKey: string },
+    denoised: DenoiseResult,
+    renew: (update: Parameters<TranscriptionJobRepository['checkpoint']>[2]) => Promise<void>
+  ) {
+    const stored = await this.storage.putFinal({
+      id: recording.id,
+      startedAt: recording.startedAt,
+      mimeType: denoised.mimeType,
+      bytes: denoised.bytes,
+      artifact: 'analysis'
+    });
+    const completed = await this.recordings.completeServerDenoisedAnalysisAudio(recording.id, stored, {
+      durationSeconds: denoised.durationSeconds,
+      sampleRateHz: denoised.sampleRateHz,
+      model: denoised.model,
+      modelVersion: denoised.modelVersion
+    });
+    if (!completed) {
+      await this.storage.deleteFinal(stored.objectKey, stored.driver).catch(() => undefined);
+      throw new DenoiseError('denoise_metadata_conflict', 'The denoised artifact could not be bound to the recording.', true);
+    }
+    await renew({
+      analysisAudioSource: 'server',
+      analysisAudioObjectKey: stored.objectKey,
+      analysisAudioSha256: stored.sha256,
+      denoiseModel: denoised.model,
+      denoiseModelVersion: denoised.modelVersion,
+      denoiseCompletedAt: new Date(this.now()).toISOString()
+    });
+    return {
+      objectKey: stored.objectKey,
+      sha256: stored.sha256,
+      mimeType: denoised.mimeType,
+      durationSeconds: denoised.durationSeconds,
+      source: 'server' as const
+    };
+  }
+
   private isStored(recording: RecordingMetadata | undefined): recording is RecordingMetadata & { objectKey: string } {
     return Boolean(recording && recording.syncState === 'uploaded' && recording.objectKey);
   }
 
-  private isDenoisedStored(recording: RecordingMetadata): recording is RecordingMetadata & {
-    denoisedAnalysisAudio: NonNullable<RecordingMetadata['denoisedAnalysisAudio']> & { objectKey: string; sha256: string; durationSeconds: number }
-  } {
+  private usableArtifact(recording: RecordingMetadata): {
+    objectKey: string;
+    sha256: string;
+    mimeType: string;
+    durationSeconds: number;
+    source: 'device' | 'server';
+  } | undefined {
     const audio = recording.denoisedAnalysisAudio;
-    return Boolean(audio && audio.state === 'ready' && audio.sampleRateHz === 48_000
-      && audio.syncState === 'uploaded' && audio.objectKey && audio.sha256 && audio.durationSeconds);
+    if (!audio || audio.state !== 'ready' || audio.sampleRateHz !== 48_000
+      || audio.syncState !== 'uploaded' || !audio.objectKey || !audio.sha256
+      || !audio.mimeType || !audio.durationSeconds || audio.durationSeconds <= 0) return undefined;
+    return {
+      objectKey: audio.objectKey,
+      sha256: audio.sha256,
+      mimeType: audio.mimeType,
+      durationSeconds: audio.durationSeconds,
+      source: audio.source ?? 'device'
+    };
   }
 }

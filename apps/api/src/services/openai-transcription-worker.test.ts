@@ -59,7 +59,7 @@ test('sends only the bound denoised analysis artifact through the mandatory diar
       };
     },
     markFailed: async () => undefined,
-    get: async () => undefined,
+    get: async () => legacyJob,
     enqueue: async (_recordingId: string, _model?: string, mode?: 'diarized', artifact?: { objectKey: string; sha256: string }) => {
       enqueuedMode = mode;
       enqueuedArtifact = artifact;
@@ -102,7 +102,9 @@ test('sends only the bound denoised analysis artifact through the mandatory diar
     }
   } as unknown as DiarizedTranscriptionPipeline;
 
-  const worker = new OpenAITranscriptionWorker(jobs, repository, storage, provider, diarized);
+  const worker = new OpenAITranscriptionWorker(jobs, repository, storage, provider, diarized, {
+    denoise: { run: async () => { throw new Error('The device artifact must bypass server denoising.'); } }
+  });
   await worker.enqueue(legacyJob.recordingId);
   expect(enqueuedMode).toBe('diarized');
   expect(enqueuedArtifact).toEqual({
@@ -118,14 +120,41 @@ test('sends only the bound denoised analysis artifact through the mandatory diar
   expect(completedInput?.turns).toHaveLength(1);
 });
 
-test('refuses to enqueue raw-only legacy recordings for Pyannote', async () => {
-  const jobs = { enqueue: async () => { throw new Error('Must not create a job'); } } as unknown as TranscriptionJobRepository;
+test('queues raw-only legacy recordings for server denoising without a device artifact', async () => {
+  let enqueuedArtifact: { objectKey: string; sha256: string } | undefined = { objectKey: 'unset', sha256: 'unset' };
+  const jobs = {
+    enqueue: async (
+      recordingId: string,
+      _model?: string,
+      mode?: 'diarized',
+      artifact?: { objectKey: string; sha256: string }
+    ) => {
+      enqueuedArtifact = artifact;
+      return {
+        recordingId,
+        state: 'queued' as const,
+        provider: 'openai' as const,
+        model: 'gpt-transcribe',
+        attempts: 0,
+        createdAt: now,
+        updatedAt: now,
+        mode
+      };
+    },
+    delete: async () => undefined
+  } as unknown as TranscriptionJobRepository;
   const recording = {
-    id: 'legacy-recording', syncState: 'uploaded', objectKey: 'legacy.webm'
+    id: 'legacy-recording', syncState: 'uploaded', objectKey: 'legacy.webm', storageDriver: 'local',
+    startedAt: now, durationSeconds: 1, mimeType: 'audio/webm', byteLength: 4, analysisState: 'not_started'
   } as RecordingMetadata;
-  const repository = { getRecording: async () => recording } as unknown as RecordingRepository;
+  const repository = {
+    getRecording: async () => recording
+  } as unknown as RecordingRepository;
   const worker = new OpenAITranscriptionWorker(
-    jobs, repository, {} as RecordingObjectStorage, {} as AudioTranscriptionProvider, {} as DiarizedTranscriptionPipeline
+    jobs, repository, {} as RecordingObjectStorage, {} as AudioTranscriptionProvider, {} as DiarizedTranscriptionPipeline,
+    { denoise: { run: async () => { throw new Error('unused'); } } }
   );
-  await expect(worker.enqueue(recording.id)).rejects.toThrow('denoised analysis audio artifact');
+  const job = await worker.enqueue(recording.id);
+  expect(job.state).toBe('queued');
+  expect(enqueuedArtifact).toBeUndefined();
 });
