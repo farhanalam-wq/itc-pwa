@@ -115,7 +115,8 @@ export class ModalDenoiseClient implements DenoiseProvider {
         throw new DenoiseError(
           typeof failure.code === 'string' ? failure.code : 'denoise_failed',
           typeof failure.message === 'string' ? failure.message : 'Modal could not complete denoising.',
-          failure.retryable === true
+          failure.retryable === true,
+          true
         );
       }
       if (status.state !== 'processing') {

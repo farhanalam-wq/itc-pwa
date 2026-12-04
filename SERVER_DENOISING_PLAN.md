@@ -1,6 +1,6 @@
 # Server-authoritative denoising implementation plan
 
-Status: implemented; operational rollout pending
+Status: staging workflow verified. Production rollout and physical-device matrix pending.
 Owner: API / audio pipeline
 Scope: `apps/api`, `apps/field-pwa`, `apps/manager`, `packages/domain`, `packages/api-client`, `packages/contracts`, deployment configuration
 Target: make every durably uploaded phone recording eligible for Pyannote + transcription + sales analysis without requiring real-time on-device DeepFilterNet inference
@@ -9,7 +9,7 @@ Target: make every durably uploaded phone recording eligible for Pyannote + tran
 
 ## 0. Implementation status
 
-Phases 0–5 and the automated part of Phase 6 are implemented on `main`. The Modal app is written but not yet deployed, so production server denoising stays disabled until the operator completes the rollout steps.
+The recent commits implement Phases 0–5 and the automated part of Phase 6. The staging Modal app is deployed with cached DeepFilterNet3 0.5.6 weights and proxy authentication. The staging pipeline was exercised with synthetic microphone input on 4 December 2026.
 
 - Contracts, repository methods, and the shared analysis transition graph: `d38fae3`, `a43dfd5`, `c1c0575`.
 - `createApp` options object: `6b4e1ab`.
@@ -22,7 +22,11 @@ Phases 0–5 and the automated part of Phase 6 are implemented on `main`. The Mo
 - Manager preparation states, playback gating, retry: `8ba5814`.
 - Automated coverage and backfill script: `59cb617`, `8475976`.
 
-Remaining work is operational: deploy the Modal app, set the production environment, run the §11.5 device matrix, backfill legacy failures, and record inference timings plus queue-age telemetry.
+The 60-second Chromium recording uploaded through a temporary Cloudflare HTTPS tunnel with device denoising off. With server denoising disabled, Manager kept the original playable and exposed audio-preparation retry. After enabling the provider, that retry produced a separate 48 kHz mono Opus artifact, 13 speaker turns, and completed conversation analysis. Manager played both versions and sought to the same transcript timestamp in each. The diarization input checksum matched the decoded analysis artifact. A separate 18-second recording was captured offline, uploaded on reconnect through the tunnel, and reached completed analysis automatically. Both source recordings were synthetic fixtures and processed in an isolated test database.
+
+An isolated S3 run completed the same pipeline and verified both signed playback URLs in Manager. The authenticated Modal HTTP client also returned and checksum-verified the complete 590-second analysis copy in 41.2 seconds, with 11.0 seconds reported by the Modal worker. The 601-second test retained the original and stopped with `audio_too_large` before requesting any model inference.
+
+Remaining rollout gates include the production API configuration and deploy, the physical-device matrix in §11.5, production backfill, and latency percentiles and queue-age telemetry.
 
 ---
 
@@ -638,8 +642,8 @@ Keep it separate from `apps/api/pyannote/` so the Pyannote model image, GPU sele
 ### 7.2 Model and image
 
 - App name: `itc-denoise-staging`.
-- Model: DeepFilterNet3, pinned package version, cached in a Modal Volume `itc-denoise-staging-models` mounted at `/models`.
-- Image: Debian slim, Python 3.12, `ffmpeg`, pinned `torch`/`torchaudio`, `deepfilternet==<pinned>`, `numpy`, `soundfile`.
+- Model: DeepFilterNet3 0.5.6, cached in a Modal Volume `itc-denoise-staging-models` mounted at `/model-weights`.
+- Image: Debian slim, Python 3.11, `ffmpeg`, `git`, pinned `torch`/`torchaudio`, `deepfilternet`, `numpy`, and `soundfile`.
 - GPU: `L4`/`A10` with `max_containers=2`, `scaledown_window=60`, timeout 600 s.
 - Do not rely on an unpinned `pip install deepfilternet`; the model download and package API must be reproducible.
 - Add a `download_model()` build function that initializes DeepFilterNet once, writes the cached model into the volume, commits it, and prints the resolved version. Deploy only after the download function succeeds.
@@ -962,9 +966,9 @@ Test on at least one iOS Safari device and one Android Chrome device:
 `.env.production.example`, `compose.yml`, and `deploy.sh`:
 
 ```
-MODAL_DENOISE_URL=https://your-workspace--itc-denoise-staging.modal.run
-MODAL_DENOISE_KEY=wk_...
-MODAL_DENOISE_SECRET=ws_...
+MODAL_DENOISE_URL=https://your-workspace--itc-denoise-staging-api.us-east.modal.run
+MODAL_DENOISE_KEY=wk-...
+MODAL_DENOISE_SECRET=ws-...
 SERVER_DENOISE_ENABLED=true
 SERVER_DENOISE_MAX_ATTEMPTS=5
 SERVER_DENOISE_MAX_INPUT_BYTES=27262976

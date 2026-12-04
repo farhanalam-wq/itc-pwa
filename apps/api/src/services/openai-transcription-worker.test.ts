@@ -250,7 +250,8 @@ function pipelineFixture(options: {
         state: 'queued',
         lastErrorStage: input.stage,
         nextAttemptAt: input.nextAttemptAt.toISOString(),
-        errorCode: input.errorCode
+        errorCode: input.errorCode,
+        ...(input.clearDenoiseJobId ? { denoiseJobId: undefined } : {})
       };
       return job;
     },
@@ -409,11 +410,12 @@ test('prepares and denoises a raw-only recording before diarization', async () =
   });
 });
 
-test('schedules a retry when server denoising fails transiently', async () => {
+test.each([false, true])('schedules a denoise retry after a remote job fails: %s', async (remoteJobFailed) => {
   const fixture = pipelineFixture({
     denoise: {
-      run: async () => {
-        throw new DenoiseError('denoise_unavailable', 'Modal is temporarily unavailable.', true);
+      run: async (_input, options) => {
+        await options?.onJobId?.('fc-synthetic-retry');
+        throw new DenoiseError('denoise_unavailable', 'Modal is temporarily unavailable.', true, remoteJobFailed);
       }
     }
   });
@@ -432,6 +434,7 @@ test('schedules a retry when server denoising fails transiently', async () => {
     errorCode: 'denoise_unavailable'
   });
   expect(fixture.analysisStates).not.toContain('error');
+  expect(fixture.getJob().denoiseJobId).toBe(remoteJobFailed ? undefined : 'fc-synthetic-retry');
 });
 
 test('fails permanently without denoising when the original cannot be prepared', async () => {

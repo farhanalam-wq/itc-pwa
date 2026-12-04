@@ -242,7 +242,8 @@ export class OpenAITranscriptionWorker {
           errorCode: error.code,
           errorMessage: error.message,
           stage,
-          nextAttemptAt
+          nextAttemptAt,
+          clearDenoiseJobId: error.remoteJobFailed
         });
         if (!retrying) return { state: 'not_ready' };
         await this.recordings.setServerDenoiseState(job.recordingId, 'queued', {

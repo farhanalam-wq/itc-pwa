@@ -1,5 +1,5 @@
 import type { Db, Document } from 'mongodb';
-import type { AnalysisState, DenoisingState, RecordingMetadata } from '@itc/domain';
+import type { AnalysisState, DenoisedAnalysisAudio, DenoisingState, RecordingMetadata } from '@itc/domain';
 import { ANALYSIS_PREDECESSORS } from './analysis-transitions';
 import type {
   CreateRecordingInput,
@@ -16,10 +16,11 @@ import type {
 } from './demo-repository';
 
 interface VisitDocument extends VisitRecord, Document {}
-interface RecordingDocument extends RecordingMetadata, Document {
+interface RecordingDocument extends Omit<RecordingMetadata, 'denoisedAnalysisAudio'>, Document {
   visitId: string;
   sha256?: string;
   storageDriver?: 'local' | 's3';
+  denoisedAnalysisAudio?: Omit<DenoisedAnalysisAudio, 'updatedAt'> & { updatedAt?: string | Date };
 }
 
 function duplicateKey(error: unknown): boolean {
@@ -61,8 +62,16 @@ function visitValue(document: VisitDocument): VisitRecord {
 }
 
 function recordingValue(document: RecordingDocument): RecordingMetadata {
-  const { _id: _ignored, visitId: _visitId, ...recording } = document;
-  return recording;
+  const { _id: _ignored, visitId: _visitId, denoisedAnalysisAudio, ...recording } = document;
+  if (!denoisedAnalysisAudio) return recording;
+  const { updatedAt, ...audio } = denoisedAnalysisAudio;
+  return {
+    ...recording,
+    denoisedAnalysisAudio: {
+      ...audio,
+      ...(updatedAt && { updatedAt: updatedAt instanceof Date ? updatedAt.toISOString() : updatedAt })
+    }
+  };
 }
 
 /** Durable adapter. Collections are initialized once during API startup. */
@@ -304,7 +313,7 @@ export class MongoRecordingRepository implements RecordingRepository {
           'denoisedAnalysisAudio.state': 'queued',
           'denoisedAnalysisAudio.source': 'server',
           'denoisedAnalysisAudio.syncState': 'queued',
-          'denoisedAnalysisAudio.updatedAt': now
+          'denoisedAnalysisAudio.updatedAt': now.toISOString()
         },
         $unset: {
           'denoisedAnalysisAudio.errorCode': '',
@@ -324,7 +333,7 @@ export class MongoRecordingRepository implements RecordingRepository {
       'denoisedAnalysisAudio.state': state,
       'denoisedAnalysisAudio.source': 'server',
       'denoisedAnalysisAudio.syncState': state === 'ready' ? 'uploaded' : 'queued',
-      'denoisedAnalysisAudio.updatedAt': new Date()
+      'denoisedAnalysisAudio.updatedAt': new Date().toISOString()
     };
     if (update.errorCode !== undefined) set['denoisedAnalysisAudio.errorCode'] = update.errorCode;
     if (update.errorMessage !== undefined) set['denoisedAnalysisAudio.errorMessage'] = update.errorMessage;
@@ -377,11 +386,7 @@ export class MongoRecordingRepository implements RecordingRepository {
         ]
       },
       {
-        $set: { denoisedAnalysisAudio },
-        $unset: {
-          'denoisedAnalysisAudio.errorCode': '',
-          'denoisedAnalysisAudio.errorMessage': ''
-        }
+        $set: { denoisedAnalysisAudio }
       }
     );
     if (result.matchedCount !== 1) return undefined;

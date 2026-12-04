@@ -2,7 +2,6 @@
 
 import base64
 import logging
-import os
 import re
 from pathlib import Path
 from time import perf_counter
@@ -10,8 +9,7 @@ from time import perf_counter
 import modal
 
 MAX_INPUT_BYTES = 26 * 1024 * 1024
-MODEL_MOUNT = "/models"
-MODEL_CACHE = f"{MODEL_MOUNT}/deepfilternet"
+MODEL_MOUNT = "/model-weights"
 AUDIO_HELPER = Path(__file__).with_name("denoise.py")
 JOB_ID_PATTERN = re.compile(r"fc-[A-Za-z0-9_-]{8,96}")
 
@@ -21,7 +19,8 @@ issued_jobs = modal.Dict.from_name("itc-denoise-staging-jobs", create_if_missing
 logger = logging.getLogger(__name__)
 
 gpu_image = (
-    modal.Image.debian_slim(python_version="3.12")
+    # DeepFilterLib 0.5.6 publishes a Linux wheel for Python 3.11.
+    modal.Image.debian_slim(python_version="3.11")
     .apt_install("ffmpeg")
     .pip_install(
         "torch==2.5.1+cu124",
@@ -29,7 +28,8 @@ gpu_image = (
         extra_index_url="https://download.pytorch.org/whl/cu124",
     )
     .pip_install_from_requirements(str(AUDIO_HELPER.with_name("requirements.txt")))
-    .env({"DF_CACHE_DIR": MODEL_CACHE, "OMP_NUM_THREADS": "2"})
+    .apt_install("git")  # DeepFilterNet invokes git while initializing its logger.
+    .env({"OMP_NUM_THREADS": "2"})
     .add_local_file(AUDIO_HELPER, "/root/denoise.py")
 )
 web_image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi==0.121.3")
@@ -42,8 +42,9 @@ web_image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi=
 )
 def download_model():
     """Warm the DeepFilterNet cache into the shared volume before deployment."""
-    from denoise import load_model
+    from denoise import download_weights, load_model
 
+    download_weights()
     load_model()
     models.commit()
     print("Cached DeepFilterNet3 model weights.")
@@ -64,7 +65,7 @@ class Denoiser:
     def load_model(self):
         from denoise import load_model
 
-        self.model, self.df_state, self.device = load_model()
+        load_model()
 
     @modal.method()
     def run(self, audio: bytes, mime_type: str):

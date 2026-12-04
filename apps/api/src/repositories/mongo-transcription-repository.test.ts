@@ -78,7 +78,7 @@ test('claimNext can target a single recording and returns ISO timestamps', async
   });
 });
 
-test('scheduleRetry requeues the same attempt with a backoff time', async () => {
+test.each([false, true])('scheduleRetry requeues with backoff and clears a finished Modal job ID: %s', async (clearDenoiseJobId) => {
   const { repository: jobs, calls } = repository(document({ state: 'queued', nextAttemptAt: new Date('2026-11-22T10:05:30.000Z') }));
   const nextAttemptAt = new Date('2026-11-22T10:05:30.000Z');
 
@@ -89,6 +89,7 @@ test('scheduleRetry requeues the same attempt with a backoff time', async () => 
     errorMessage: 'Modal was slow.',
     stage: 'denoising',
     nextAttemptAt,
+    clearDenoiseJobId,
     now: new Date('2026-11-22T10:05:00.000Z')
   });
 
@@ -104,6 +105,9 @@ test('scheduleRetry requeues the same attempt with a backoff time', async () => 
     },
     $unset: { processingStartedAt: '' }
   });
+  expect(calls[0]!.update?.$unset).toEqual(clearDenoiseJobId
+    ? { processingStartedAt: '', denoiseJobId: '' }
+    : { processingStartedAt: '' });
   expect(retried?.nextAttemptAt).toBe('2026-11-22T10:05:30.000Z');
 });
 

@@ -10,7 +10,7 @@ Artifact precedence: a ready server artifact wins over late device uploads; a co
 
 Verification: API route, worker, repository, Modal client, and FFmpeg preparation tests; Field PWA upload/registration tests; manager state-mapping tests; workspace typecheck and production build. See `SERVER_DENOISING_PLAN.md` for the design and `docs/server-denoising-setup.md` for deployment.
 
-Remaining operational work: deploy the Modal app and set `MODAL_DENOISE_*` plus `SERVER_DENOISE_ENABLED=true`; run the device matrix in `SERVER_DENOISING_PLAN.md` §11.5; backfill legacy failures; then record p50/p95 inference timings and queue-age telemetry.
+Staging verification used a synthetic browser recording through Cloudflare HTTPS, live Modal DeepFilterNet and Pyannote, OpenAI transcription and analysis, and Manager playback and evidence review. This uncovered fixes to the Modal model image and Mongo recording responses. The production deployment, physical-device checks in `SERVER_DENOISING_PLAN.md` §11.5, legacy backfill, and queue-age and latency percentile measurements remain pending.
 
 ## Recording startup coordination — implemented (superseded)
 

@@ -12,7 +12,8 @@ export class DenoiseError extends Error {
   constructor(
     readonly code: string,
     message: string,
-    readonly retryable: boolean
+    readonly retryable: boolean,
+    readonly remoteJobFailed = false
   ) {
     super(message);
     this.name = 'DenoiseError';

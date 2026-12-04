@@ -66,6 +66,7 @@ export interface TranscriptionJobRepository {
     errorMessage: string;
     stage?: TranscriptionJob['stage'];
     nextAttemptAt: Date;
+    clearDenoiseJobId?: boolean;
     now?: Date;
   }): Promise<TranscriptionJob | undefined>;
   get(recordingId: string): Promise<TranscriptionJob | undefined>;
@@ -247,6 +248,7 @@ export class MongoTranscriptionRepository {
     errorMessage: string;
     stage?: TranscriptionJob['stage'];
     nextAttemptAt: Date;
+    clearDenoiseJobId?: boolean;
     now?: Date;
   }): Promise<TranscriptionJob | undefined> {
     const now = input.now ?? new Date();
@@ -262,7 +264,10 @@ export class MongoTranscriptionRepository {
           ...(input.stage ? { stage: input.stage, lastErrorStage: input.stage } : {}),
           updatedAt: now
         },
-        $unset: { processingStartedAt: '' }
+        $unset: {
+          processingStartedAt: '',
+          ...(input.clearDenoiseJobId ? { denoiseJobId: '' } : {})
+        }
       },
       { returnDocument: 'after' }
     );

@@ -96,7 +96,7 @@ test('a successful server artifact CAS returns the stored recording', async () =
   });
 
   expect(result?.denoisedAnalysisAudio).toMatchObject({ state: 'ready', source: 'server' });
-  expect(calls[0]!.args[1]).toMatchObject({
+  expect(calls[0]!.args[1]).toEqual({
     $set: {
       denoisedAnalysisAudio: {
         state: 'ready',
@@ -105,16 +105,28 @@ test('a successful server artifact CAS returns the stored recording', async () =
         objectKey: stored().objectKey,
         sha256: stored().sha256,
         sampleRateHz: 48_000,
-        durationSeconds: 60
+        durationSeconds: 60,
+        byteLength: stored().byteLength,
+        mimeType: stored().mimeType,
+        model: 'DeepFilterNet3',
+        modelVersion: '0.5.6',
+        updatedAt: expect.any(String)
       }
-    },
-    $unset: {
-      'denoisedAnalysisAudio.errorCode': '',
-      'denoisedAnalysisAudio.errorMessage': ''
     }
   });
   // visitId stays internal to the Mongo document.
   expect(result).not.toHaveProperty('visitId');
+});
+
+test('converts legacy Mongo denoising timestamps to ISO strings on read', async () => {
+  const updatedAt = new Date('2026-12-04T00:00:00.000Z');
+  const { repository } = fakeDatabase({ found: {
+    id: 'recording-1',
+    denoisedAnalysisAudio: { state: 'failed', source: 'server', updatedAt }
+  } });
+
+  expect((await repository.getRecording('recording-1'))?.denoisedAnalysisAudio?.updatedAt)
+    .toBe(updatedAt.toISOString());
 });
 
 test('finds uploaded recordings that have no pipeline job', async () => {

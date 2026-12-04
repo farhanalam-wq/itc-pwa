@@ -20,9 +20,9 @@ modal run modal_app.py::download_model
 modal deploy modal_app.py
 ```
 
-Run `download_model` before the first deploy (and after changing the pinned DeepFilterNet version). It builds the GPU image, downloads the model weights into the `itc-denoise-staging-models` Volume, and commits them; the serving containers mount that volume read-only. The app uses an L4/A10 GPU with at most two containers, a 60-second scale-down window, and a 600-second timeout.
+Run `download_model` before the first deploy and after changing the pinned model. It validates the DeepFilterNet3 weights and commits them to `itc-denoise-staging-models`. The inference containers read those weights from `/model-weights` on a read-only mount. The image uses Python 3.11 for the pinned DeepFilterLib 0.5.6 wheel. The app uses an L4/A10 GPU with at most two containers, a 60-second scale-down window, and a 600-second timeout.
 
-Create a Modal proxy-auth token and use its key and secret as `MODAL_DENOISE_KEY` and `MODAL_DENOISE_SECRET`. The API sends them as `Modal-Key` and `Modal-Secret` headers, matching the existing Pyannote integration.
+Create a Modal proxy token and use its key and secret as `MODAL_DENOISE_KEY` and `MODAL_DENOISE_SECRET`. For a scoped token, grant it access to the Modal environment where the app was deployed. The API sends `Modal-Key` and `Modal-Secret` headers. Verify that an unauthenticated request returns `401` and that the configured token reaches `GET /jobs/fc-verification-probe` and receives `job_unavailable`. Check the Pyannote credentials separately so transcription can start after denoising. [Modal proxy token documentation](https://modal.com/docs/guide/webhook-proxy-auth)
 
 ## Configure the API
 
@@ -30,14 +30,14 @@ Set these values in `.env.production` (or the API environment):
 
 ```bash
 SERVER_DENOISE_ENABLED=true
-MODAL_DENOISE_URL=https://<workspace>--itc-denoise-staging.modal.run
+MODAL_DENOISE_URL=https://<workspace>--itc-denoise-staging-api.us-east.modal.run
 MODAL_DENOISE_KEY=<modal proxy-auth key>
 MODAL_DENOISE_SECRET=<modal proxy-auth secret>
 SERVER_DENOISE_MAX_ATTEMPTS=5
 SERVER_DENOISE_MAX_INPUT_BYTES=27262976
 ```
 
-`MODAL_DENOISE_URL` must be an HTTPS `*.modal.run` origin with no path, query, or credentials. The API logs whether server denoising is enabled at startup. If the variables are absent, the API still accepts originals and device artifacts. A recording that needs a server artifact fails with `server_denoise_not_configured` rather than being silently sent to Pyannote; the manager shows an audio-preparation failure, and the backfill below resets those recordings once a provider is configured.
+Copy `MODAL_DENOISE_URL` from the `api` endpoint in the `modal deploy` output. It must be an HTTPS `*.modal.run` origin with no path, query, or credentials. For local development, use the ignored `apps/api/.env`. The API logs whether server denoising is enabled at startup. With the feature disabled, originals and device artifacts are still accepted. A recording that needs a server artifact fails with `server_denoise_not_configured`. The manager can retry audio preparation after a provider is configured.
 
 Retries use a 30 s, 2 min, 8 min, 30 min backoff, up to `SERVER_DENOISE_MAX_ATTEMPTS`. Permanent input failures (undecodable audio, empty audio, over ten minutes, or an oversized output) stop immediately and surface a terminal manager state.
 

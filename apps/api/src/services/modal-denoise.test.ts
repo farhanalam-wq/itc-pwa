@@ -135,7 +135,7 @@ test('maps a failed job to a retryable denoise error', async () => {
   const error = await client.run(input(), { resumeJobId: JOB_ID }).catch((thrown: unknown) => thrown);
 
   expect(error).toBeInstanceOf(DenoiseError);
-  expect(error).toMatchObject({ code: 'denoise_timeout', message: 'Too slow.', retryable: true });
+  expect(error).toMatchObject({ code: 'denoise_timeout', message: 'Too slow.', retryable: true, remoteJobFailed: true });
 });
 
 test('keeps a permanent job failure non-retryable', async () => {

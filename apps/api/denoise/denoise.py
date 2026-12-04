@@ -11,12 +11,12 @@ from pathlib import Path
 import numpy as np
 
 MODEL = "DeepFilterNet3"
+MODEL_PATH = Path("/model-weights") / MODEL
 SAMPLE_RATE = 48_000
 OUTPUT_MIME_TYPE = "audio/ogg"
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 _MODEL = None
 _DF_STATE = None
-_DEVICE = "cpu"
 
 
 def model_version() -> str:
@@ -71,33 +71,39 @@ def encode_opus(pcm: bytes) -> bytes:
     )
 
 
+def download_weights() -> None:
+    from df.utils import download_file
+
+    if not (MODEL_PATH / "config.ini").is_file():
+        url = f"https://raw.githubusercontent.com/Rikorose/DeepFilterNet/v0.5.6/models/{MODEL}.zip"
+        download_file(url, str(MODEL_PATH.parent), extract=True)
+
+
 def load_model():
     """Load DeepFilterNet3 once per container and cache the resolved state."""
-    global _MODEL, _DF_STATE, _DEVICE
+    global _MODEL, _DF_STATE
     if _MODEL is not None and _DF_STATE is not None:
-        return _MODEL, _DF_STATE, _DEVICE
+        return _MODEL, _DF_STATE
 
-    import torch
     from df.enhance import init_df
 
-    model, df_state, _ = init_df()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = model.to(device).eval()
-    _MODEL, _DF_STATE, _DEVICE = model, df_state, device
-    return _MODEL, _DF_STATE, _DEVICE
+    model, df_state, _ = init_df(model_base_dir=str(MODEL_PATH), log_file=None)
+    _MODEL, _DF_STATE = model.eval(), df_state
+    return _MODEL, _DF_STATE
 
 
 def enhance_pcm(pcm: bytes) -> bytes:
     import torch
     from df.enhance import enhance
 
-    model, df_state, device = load_model()
+    model, df_state = load_model()
     samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-    audio = torch.from_numpy(samples).unsqueeze(0).to(device)
+    # DeepFilterNet computes features from a NumPy array on the CPU, then moves them to the model's device.
+    audio = torch.from_numpy(samples).unsqueeze(0)
     with torch.inference_mode():
         enhanced = enhance(model, df_state, audio, pad=True)
-    enhanced = enhanced.squeeze(0).detach().clamp(-1.0, 1.0).cpu().numpy()
-    return (enhanced * 32768.0).round().astype(np.int16).tobytes()
+    enhanced = enhanced.squeeze(0).detach().cpu().numpy()
+    return np.clip(np.rint(enhanced * 32768.0), -32768, 32767).astype(np.int16).tobytes()
 
 
 def denoise(audio: bytes) -> dict[str, object]:
@@ -120,7 +126,3 @@ def denoise(audio: bytes) -> dict[str, object]:
         "modelVersion": model_version(),
         "mimeType": OUTPUT_MIME_TYPE,
     }
-
-
-def cache_dir() -> Path:
-    return Path("/models/deepfilternet")
