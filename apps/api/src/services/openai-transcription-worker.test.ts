@@ -162,6 +162,8 @@ test('queues raw-only legacy recordings for server denoising without a device ar
 
 function pipelineFixture(options: {
   denoise?: DenoiseProvider;
+  recordingDurationSeconds?: number;
+  deviceArtifactDurationSeconds?: number;
   prepareDenoiseInput?: () => Promise<{
     bytes: Uint8Array<ArrayBuffer>;
     mimeType: string;
@@ -182,13 +184,26 @@ function pipelineFixture(options: {
   let recording: RecordingMetadata = {
     id: recordingId,
     startedAt: now,
-    durationSeconds: 1,
+    durationSeconds: options.recordingDurationSeconds ?? 1,
     mimeType: 'audio/webm',
     byteLength: 4,
     syncState: 'uploaded',
     analysisState: 'not_started',
     storageDriver: 'local',
-    objectKey: 'local-recordings/synthetic-pipeline-recording.webm'
+    objectKey: 'local-recordings/synthetic-pipeline-recording.webm',
+    ...(options.deviceArtifactDurationSeconds === undefined ? {} : {
+      denoisedAnalysisAudio: {
+        state: 'ready' as const,
+        source: 'device' as const,
+        syncState: 'uploaded' as const,
+        objectKey: 'local-recordings/synthetic-pipeline-recording.device.ogg',
+        byteLength: 3,
+        mimeType: 'audio/ogg',
+        sha256: 'e'.repeat(64),
+        sampleRateHz: 48_000,
+        durationSeconds: options.deviceArtifactDurationSeconds
+      }
+    })
   };
   const analysisStates: AnalysisState[] = [];
   const stored = {
@@ -435,4 +450,57 @@ test('fails permanently without denoising when the original cannot be prepared',
     state: 'failed',
     errorCode: 'unsupported_audio_format'
   });
+});
+
+test('rejects a denoised artifact whose duration does not match the original', async () => {
+  const fixture = pipelineFixture({
+    prepareDenoiseInput: async () => ({
+      bytes: new Uint8Array([1, 2, 3, 4]),
+      mimeType: 'audio/ogg',
+      durationSeconds: 60,
+      sha256: 'c'.repeat(64)
+    }),
+    denoise: {
+      run: async () => ({
+        bytes: new Uint8Array([7, 7, 7]),
+        mimeType: 'audio/ogg',
+        sha256: 'd'.repeat(64),
+        byteLength: 3,
+        durationSeconds: 10,
+        sampleRateHz: 48_000,
+        model: 'DeepFilterNet3',
+        modelVersion: 'test-version',
+        jobId: 'fc-synthetic-job'
+      })
+    }
+  });
+  const result = await fixture.worker.runNext('synthetic-pipeline-recording');
+
+  expect(result.state).toBe('failed');
+  expect(fixture.getDiarizedCalls()).toBe(0);
+  expect(fixture.getRecording().denoisedAnalysisAudio).toMatchObject({
+    state: 'failed',
+    errorCode: 'denoised_audio_duration_mismatch'
+  });
+  expect(fixture.getRecording().denoisedAnalysisAudio?.objectKey).toBeUndefined();
+});
+
+test('uses a complete device artifact without calling Modal', async () => {
+  const fixture = pipelineFixture({ recordingDurationSeconds: 60, deviceArtifactDurationSeconds: 59 });
+  const result = await fixture.worker.runNext('synthetic-pipeline-recording');
+
+  expect(result.state).toBe('completed');
+  expect(fixture.getDenoiseCalls()).toBe(0);
+  expect(fixture.getDiarizedCalls()).toBe(1);
+  expect(fixture.getRecording().denoisedAnalysisAudio).toMatchObject({ source: 'device' });
+});
+
+test('falls back to server denoising when the device artifact is too short', async () => {
+  const fixture = pipelineFixture({ recordingDurationSeconds: 60, deviceArtifactDurationSeconds: 10 });
+  const result = await fixture.worker.runNext('synthetic-pipeline-recording');
+
+  expect(result.state).toBe('completed');
+  expect(fixture.getDenoiseCalls()).toBe(1);
+  expect(fixture.getDiarizedCalls()).toBe(1);
+  expect(fixture.getRecording().denoisedAnalysisAudio).toMatchObject({ source: 'server' });
 });

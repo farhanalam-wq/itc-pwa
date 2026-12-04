@@ -187,7 +187,7 @@ export class OpenAITranscriptionWorker {
               analysisAudioSha256: deviceArtifact.sha256
             });
           } else {
-            artifact = await this.storeServerArtifact(recording, denoised, renew);
+            artifact = await this.storeServerArtifact(recording, denoised, prepared.durationSeconds, renew);
           }
         }
       } else if (job.analysisAudioObjectKey !== artifact.objectKey || job.analysisAudioSha256 !== artifact.sha256) {
@@ -285,8 +285,20 @@ export class OpenAITranscriptionWorker {
   private async storeServerArtifact(
     recording: RecordingMetadata & { objectKey: string },
     denoised: DenoiseResult,
+    expectedDurationSeconds: number,
     renew: (update: Parameters<TranscriptionJobRepository['checkpoint']>[2]) => Promise<void>
   ) {
+    // A complete analysis copy must match the duration of the prepared
+    // original. Reject a truncated or padded result before it is stored.
+    const toleranceSeconds = Math.max(2, Math.min(5, expectedDurationSeconds * 0.05));
+    if (!Number.isFinite(denoised.durationSeconds)
+      || Math.abs(denoised.durationSeconds - expectedDurationSeconds) > toleranceSeconds) {
+      throw new DenoiseError(
+        'denoised_audio_duration_mismatch',
+        'The denoised analysis audio did not match the duration of the original recording.',
+        false
+      );
+    }
     const stored = await this.storage.putFinal({
       id: recording.id,
       startedAt: recording.startedAt,
@@ -336,6 +348,10 @@ export class OpenAITranscriptionWorker {
     if (!audio || audio.state !== 'ready' || audio.sampleRateHz !== 48_000
       || audio.syncState !== 'uploaded' || !audio.objectKey || !audio.sha256
       || !audio.mimeType || !audio.durationSeconds || audio.durationSeconds <= 0) return undefined;
+    // An artifact that cannot cover the registered recording is incomplete;
+    // fall back to server denoising instead of sending a partial copy.
+    const toleranceSeconds = Math.max(2, Math.min(5, recording.durationSeconds * 0.05));
+    if (Math.abs(audio.durationSeconds - recording.durationSeconds) > toleranceSeconds) return undefined;
     return {
       objectKey: audio.objectKey,
       sha256: audio.sha256,
