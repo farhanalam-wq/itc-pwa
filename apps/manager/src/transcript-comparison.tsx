@@ -19,10 +19,10 @@ function clipText(result: TranscriptionComparisonRun['results'][string] | undefi
   return result.text;
 }
 
-export function TranscriptComparisonPanel({ api, recordingId, canStart, seeking, onSeek, formatTimestamp }: {
+export function TranscriptComparisonPanel({ api, recordingId, audioReady, seeking, onSeek, formatTimestamp }: {
   api: ApiClient;
   recordingId: string;
-  canStart: boolean;
+  audioReady: boolean;
   seeking: boolean;
   onSeek: (startMs: number) => void;
   formatTimestamp: (ms: number) => string;
@@ -40,16 +40,23 @@ export function TranscriptComparisonPanel({ api, recordingId, canStart, seeking,
 
   useEffect(() => {
     let cancelled = false;
-    void api.listTranscriptionComparisons(recordingId).then((loaded) => {
-      if (!cancelled) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const load = async () => {
+      try {
+        const loaded = await api.listTranscriptionComparisons(recordingId);
+        if (cancelled) return;
         setList(loaded);
         setSelectedId((current) => current ?? loaded.comparisons[0]?.id);
+        if (open && loaded.availableProviders.length && !loaded.comparisons.length) {
+          timer = setTimeout(() => void load(), 3_500);
+        }
+      } catch (cause) {
+        if (!cancelled) setError(cause instanceof Error ? cause.message : 'Could not load comparison history.');
       }
-    }).catch((cause: unknown) => {
-      if (!cancelled) setError(cause instanceof Error ? cause.message : 'Could not load comparison history.');
-    });
-    return () => { cancelled = true; };
-  }, [api, recordingId, refresh]);
+    };
+    void load();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [api, open, recordingId, refresh]);
 
   useEffect(() => {
     if (!open || !selectedId) return;
@@ -71,18 +78,17 @@ export function TranscriptComparisonPanel({ api, recordingId, canStart, seeking,
     return () => { cancelled = true; clearTimeout(timer); };
   }, [api, open, recordingId, refresh, selectedId]);
 
-  async function run(provider?: TranscriptionComparisonProvider) {
+  async function retry(provider: TranscriptionComparisonProvider) {
+    if (!comparison) return;
     setPending(true);
     setError(undefined);
     try {
-      const result = provider && comparison
-        ? await api.retryTranscriptionComparisonRun(recordingId, comparison.id, provider)
-        : await api.startTranscriptionComparison(recordingId);
+      const result = await api.retryTranscriptionComparisonRun(recordingId, comparison.id, provider);
       setComparison(result);
       setSelectedId(result.id);
       setRefresh((revision) => revision + 1);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not queue the comparison.');
+      setError(cause instanceof Error ? cause.message : 'Could not retry the comparison.');
     } finally {
       setPending(false);
     }
@@ -94,11 +100,10 @@ export function TranscriptComparisonPanel({ api, recordingId, canStart, seeking,
   const selectedProvider = runs.some(({ provider }) => provider === mobileProvider) ? mobileProvider : runs[0]?.provider;
   const clips = comparison?.clips ?? [];
   const providers = list?.availableProviders ?? [];
-  const newerOptions = providers.some((provider) => !runs.some((item) => item.provider === provider));
 
   return <section className="transcript-comparison" aria-label="Transcript comparison">
     <button className="transcript-action" type="button" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)}>
-      {open ? 'Hide transcript comparison' : 'Compare transcriptions'}
+      {open ? 'Hide transcript comparisons' : 'View transcript comparisons'}
     </button>
     {open && <div className="transcript-comparison-body" id={panelId}>
       <div className="transcript-comparison-controls">
@@ -111,21 +116,20 @@ export function TranscriptComparisonPanel({ api, recordingId, canStart, seeking,
             {list?.comparisons.map(({ id, createdAt }) => <option key={id} value={id}>{new Date(createdAt).toLocaleString()}</option>)}
           </select>
         </label>}
-        {canStart && Boolean(providers.length) && (!comparison || comparison.state === 'stale' || newerOptions) &&
-          <button className="transcript-action" type="button" disabled={pending || active || Boolean(selectedId && !comparison)} onClick={() => void run()}>
-            {pending ? 'Queueing…' : 'Run available transcribers'}
-          </button>}
       </div>
       {error && <p className="capture-transcript-message" role="alert">{error}{' '}
-        <button className="transcript-action" type="button" onClick={() => setRefresh((revision) => revision + 1)}>Reload</button>
+        <button className="transcript-action" type="button" onClick={() => {
+          setError(undefined);
+          setRefresh((revision) => revision + 1);
+        }}>Reload</button>
       </p>}
       {!error && !comparison && <p className="capture-transcript-message" role="status">{selectedId ? 'Loading comparison…'
-        : canStart ? `Compare ${providers.map((provider) => providerLabels[provider]).join(', ')} on the same denoised audio.`
-          : 'A complete denoised audio copy is required to start a comparison.'}</p>}
+        : audioReady ? 'No comparison results yet. New recordings are compared automatically.'
+          : 'Comparison starts automatically when the denoised audio is ready.'}</p>}
       {comparison?.errorMessage && <p className="capture-transcript-message" role="alert">{comparison.errorMessage}</p>}
       {active && !clips.length && <p className="capture-transcript-message" role="status">{comparison?.state === 'queued' ? 'Comparison queued.' : 'Preparing the shared speaker timeline…'}</p>}
       {comparison?.state === 'failed' && comparison.retryable && providers.length > 0 &&
-        <button className="transcript-action" type="button" disabled={pending} onClick={() => void run(providers[0])}>Retry comparison</button>}
+        <button className="transcript-action" type="button" disabled={pending} onClick={() => void retry(providers[0]!)}>Retry comparison</button>}
       {clips.length > 0 && comparison?.state !== 'stale' && <>
         <label className="transcript-comparison-mobile-provider">
           <span>Transcriber</span>
@@ -146,7 +150,7 @@ export function TranscriptComparisonPanel({ api, recordingId, canStart, seeking,
               <span className="transcript-comparison-status">{item.state} · {finalized}/{clips.length} clips</span>
               {item.errorMessage && <span>{item.errorMessage}</span>}
               {item.retryable && providers.includes(item.provider) &&
-                <button className="transcript-action" type="button" disabled={pending || active} onClick={() => void run(item.provider)}>Retry</button>}
+                <button className="transcript-action" type="button" disabled={pending || active} onClick={() => void retry(item.provider)}>Retry</button>}
             </th>;
           })}</tr></thead>
           <tbody>{clips.map((clip) => <tr key={clip.id}>

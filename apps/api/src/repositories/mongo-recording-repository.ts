@@ -18,6 +18,7 @@ import type {
 interface VisitDocument extends VisitRecord, Document {}
 interface RecordingDocument extends Omit<RecordingMetadata, 'denoisedAnalysisAudio'>, Document {
   visitId: string;
+  comparisonPending?: true;
   sha256?: string;
   storageDriver?: 'local' | 's3';
   denoisedAnalysisAudio?: Omit<DenoisedAnalysisAudio, 'updatedAt'> & { updatedAt?: string | Date };
@@ -62,7 +63,7 @@ function visitValue(document: VisitDocument): VisitRecord {
 }
 
 function recordingValue(document: RecordingDocument): RecordingMetadata {
-  const { _id: _ignored, visitId: _visitId, denoisedAnalysisAudio, ...recording } = document;
+  const { _id: _ignored, visitId: _visitId, comparisonPending: _comparisonPending, denoisedAnalysisAudio, ...recording } = document;
   if (!denoisedAnalysisAudio) return recording;
   const { updatedAt, ...audio } = denoisedAnalysisAudio;
   return {
@@ -80,7 +81,7 @@ export class MongoRecordingRepository implements RecordingRepository {
   private readonly recordings;
   private readonly pendingUploads;
 
-  constructor(database: Db) {
+  constructor(database: Db, private readonly autoCompare = false) {
     this.visits = database.collection<VisitDocument>('visits');
     this.recordings = database.collection<RecordingDocument>('recordings');
     this.pendingUploads = database.collection<RecordingDocument>('pending_recording_uploads');
@@ -94,6 +95,7 @@ export class MongoRecordingRepository implements RecordingRepository {
       this.recordings.createIndex({ visitId: 1, startedAt: -1 }, { name: 'recording_visit_history' }),
       this.recordings.createIndex({ syncState: 1, startedAt: -1 }, { name: 'recording_sync_queue' }),
       this.recordings.createIndex({ analysisState: 1, startedAt: -1 }, { name: 'recording_transcription_queue' }),
+      ...(this.autoCompare ? [this.recordings.createIndex({ comparisonPending: 1 }, { sparse: true, name: 'recording_comparison_queue' })] : []),
       this.recordings.createIndex(
         { syncState: 1, 'denoisedAnalysisAudio.state': 1, 'denoisedAnalysisAudio.syncState': 1 },
         { name: 'recording_analysis_audio_queue' }
@@ -285,7 +287,9 @@ export class MongoRecordingRepository implements RecordingRepository {
       'denoisedAnalysisAudio.mimeType': stored.mimeType
     };
     if (existingAudio?.denoisedAnalysisAudio?.sha256) updateQuery['denoisedAnalysisAudio.sha256'] = stored.sha256;
-    const updated = await this.recordings.updateOne(updateQuery, { $set: { denoisedAnalysisAudio } });
+    const updated = await this.recordings.updateOne(updateQuery, {
+      $set: { denoisedAnalysisAudio, ...(this.autoCompare ? { comparisonPending: true as const } : {}) }
+    });
     if (updated.matchedCount !== 1) return undefined;
     const saved = await this.getRecording(id);
     const savedAudio = saved?.denoisedAnalysisAudio;
@@ -386,7 +390,7 @@ export class MongoRecordingRepository implements RecordingRepository {
         ]
       },
       {
-        $set: { denoisedAnalysisAudio }
+        $set: { denoisedAnalysisAudio, ...(this.autoCompare ? { comparisonPending: true as const } : {}) }
       }
     );
     if (result.matchedCount !== 1) return undefined;
@@ -407,6 +411,30 @@ export class MongoRecordingRepository implements RecordingRepository {
       { $project: { _id: 0, id: 1 } }
     ]).toArray();
     return missing.map(({ id }) => id);
+  }
+
+  async findPendingComparisons(limit = 50): Promise<RecordingMetadata[]> {
+    const recordings = await this.recordings.find({
+      comparisonPending: true,
+      syncState: 'uploaded',
+      storageDriver: { $in: ['local', 's3'] },
+      'denoisedAnalysisAudio.state': 'ready',
+      'denoisedAnalysisAudio.syncState': 'uploaded',
+      'denoisedAnalysisAudio.sampleRateHz': 48_000,
+      'denoisedAnalysisAudio.objectKey': { $type: 'string', $ne: '' },
+      'denoisedAnalysisAudio.sha256': { $type: 'string', $ne: '' },
+      'denoisedAnalysisAudio.mimeType': { $type: 'string', $ne: '' },
+      'denoisedAnalysisAudio.durationSeconds': { $gt: 0 }
+    }).limit(limit).toArray();
+    return recordings.map(recordingValue);
+  }
+
+  async acknowledgeComparison(recordingId: string, artifact: { objectKey: string; sha256: string }) {
+    await this.recordings.updateOne({
+      id: recordingId, comparisonPending: true,
+      'denoisedAnalysisAudio.objectKey': artifact.objectKey,
+      'denoisedAnalysisAudio.sha256': artifact.sha256
+    }, { $unset: { comparisonPending: '' } });
   }
 
   async transitionAnalysisState(id: string, next: AnalysisState): Promise<boolean> {
@@ -430,8 +458,8 @@ export class MongoRecordingRepository implements RecordingRepository {
   }
 }
 
-export async function createMongoRecordingRepository(database: Db): Promise<MongoRecordingRepository> {
-  const repository = new MongoRecordingRepository(database);
+export async function createMongoRecordingRepository(database: Db, autoCompare = false): Promise<MongoRecordingRepository> {
+  const repository = new MongoRecordingRepository(database, autoCompare);
   await repository.initialize();
   return repository;
 }

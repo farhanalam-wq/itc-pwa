@@ -28,7 +28,7 @@ bun run --cwd apps/api prototype:transcribe-live openai
 bun run --cwd apps/api prototype:transcribe-live gemini
 ```
 
-In the Manager, open the transcript for a finalized recording with a ready denoised copy and choose **Compare transcriptions**. Run the available models. For scoring, save the completed comparison detail response from the Manager’s authenticated request to `GET /v1/recordings/:recordingId/transcript-comparisons/:comparisonId` as a local JSON file. Prepare a human-reviewed reference after listening to each clip. Use an empty reference string only when the clip contains no speech. Keep the audio and these working files outside Git.
+Upload a new recording with comparisons enabled. The API queues all configured models once the denoised copy is stored. In the Manager, open the transcript and choose **View transcript comparisons** to check progress. For scoring, save the completed comparison detail response from the Manager’s authenticated request to `GET /v1/recordings/:recordingId/transcript-comparisons/:comparisonId` as a local JSON file. Prepare a human-reviewed reference after listening to each clip. Use an empty reference string only when the clip contains no speech. Keep the audio and these working files outside Git.
 
 ```json
 {

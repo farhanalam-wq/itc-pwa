@@ -12,6 +12,7 @@ function fakeDatabase(options: {
   updated?: number;
   aggregateRows?: unknown[];
   found?: unknown;
+  autoCompare?: boolean;
 } = {}) {
   const calls: Call[] = [];
   const collection = (name: string) => ({
@@ -28,7 +29,7 @@ function fakeDatabase(options: {
       return { async toArray() { return options.aggregateRows ?? []; } };
     }
   });
-  return { repository: new MongoRecordingRepository({ collection } as unknown as Db), calls };
+  return { repository: new MongoRecordingRepository({ collection } as unknown as Db, options.autoCompare), calls };
 }
 
 function stored() {
@@ -127,6 +128,35 @@ test('converts legacy Mongo denoising timestamps to ISO strings on read', async 
 
   expect((await repository.getRecording('recording-1'))?.denoisedAnalysisAudio?.updatedAt)
     .toBe(updatedAt.toISOString());
+});
+
+test('device and server finalization write the comparison marker with the ready artifact', async () => {
+  for (const source of ['device', 'server'] as const) {
+    const metadata = { sampleRateHz: 48_000 as const, durationSeconds: 60, model: 'synthetic', modelVersion: 'fixture' };
+    const { repository, calls } = fakeDatabase({ autoCompare: true, updated: 1, found: {
+      id: 'recording-1', comparisonPending: true,
+      denoisedAnalysisAudio: { ...metadata, ...stored(), state: 'ready', syncState: 'uploaded', source }
+    } });
+    const result = source === 'device'
+      ? await repository.completeDenoisedAnalysisAudio('recording-1', stored())
+      : await repository.completeServerDenoisedAnalysisAudio('recording-1', stored(), metadata);
+    expect(result?.denoisedAnalysisAudio?.source).toBe(source);
+    expect(result).not.toHaveProperty('comparisonPending');
+    expect(calls.find(({ operation }) => operation === 'updateOne')?.args[1]).toMatchObject({
+      $set: { comparisonPending: true, denoisedAnalysisAudio: { state: 'ready', sha256: stored().sha256 } }
+    });
+  }
+});
+
+test('acknowledges only the artifact that was queued for comparison', async () => {
+  const { repository, calls } = fakeDatabase();
+  const artifact = stored();
+  await repository.acknowledgeComparison('recording-1', artifact);
+  expect(calls[0]!.args).toEqual([{
+    id: 'recording-1', comparisonPending: true,
+    'denoisedAnalysisAudio.objectKey': artifact.objectKey,
+    'denoisedAnalysisAudio.sha256': artifact.sha256
+  }, { $unset: { comparisonPending: '' } }]);
 });
 
 test('finds uploaded recordings that have no pipeline job', async () => {

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { RecordingMetadata, TranscriptionComparisonProvider, TranscriptionComparisonRun } from '@itc/domain';
 import type { RecordingRepository } from '../repositories/demo-repository';
+import type { MongoRecordingRepository } from '../repositories/mongo-recording-repository';
 import type { ComparisonArtifact, ComparisonDocument, MongoTranscriptionComparisonRepository } from '../repositories/mongo-transcription-comparison-repository';
 import type { TranscriptionJobRepository } from '../repositories/mongo-transcription-repository';
 import { GEMINI_LIVE_TRANSCRIPTION_MODEL, transcribeGeminiLive } from '../prototypes/gemini-live-transcription';
@@ -56,6 +57,25 @@ export class TranscriptionComparisonWorker {
       providers.push({ provider: 'gemini-live', model: GEMINI_LIVE_TRANSCRIPTION_MODEL, configuration: 'single-turn-verbatim-en-hi-bn-v1' });
     }
     return providers;
+  }
+
+  async enqueuePending(recordings: Pick<MongoRecordingRepository, 'findPendingComparisons' | 'acknowledgeComparison'>, signal: AbortSignal) {
+    const providers = this.providers();
+    for (const recording of await recordings.findPendingComparisons()) {
+      if (signal.aborted) return;
+      const artifact = comparisonArtifact(recording);
+      if (!artifact) continue;
+      try {
+        await this.comparisons.enqueue(recording.id, artifact, providers);
+        if (await this.recordings.getRecording(recording.id)) {
+          await recordings.acknowledgeComparison(recording.id, artifact);
+        } else {
+          await this.comparisons.deleteRecording(recording.id);
+        }
+      } catch {
+        console.error(`Could not queue automatic transcription comparison for recording ${recording.id}.`);
+      }
+    }
   }
 
   async runNext(shutdown: AbortSignal) {

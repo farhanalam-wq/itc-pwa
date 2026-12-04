@@ -1045,7 +1045,7 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
       })()}
     </section>
     <TranscriptComparisonPanel key={recordingId} api={captureApi} recordingId={recordingId}
-      canStart={hasUploadedAnalysisAudio(recording)} seeking={captureAudioLoading !== null}
+      audioReady={hasUploadedAnalysisAudio(recording)} seeking={captureAudioLoading !== null}
       formatTimestamp={formatTurnTimestamp} onSeek={(startMs) => void seekCaptureAudio(recordingId, startMs, 'denoised')} />
     {isAudioPreparationFailure(recording) && <section className="capture-audio-preparation" role="alert">
       <strong>Audio preparation failed</strong>

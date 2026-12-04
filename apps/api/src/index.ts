@@ -36,7 +36,8 @@ async function start(): Promise<void> {
   const mongoClient = new MongoClient(mongo.uri, { serverSelectionTimeoutMS: 5_000 });
   await mongoClient.connect();
   const database = mongoClient.db(mongo.database);
-  const repository = await createMongoRecordingRepository(database);
+  const autoCompare = Bun.env.TRANSCRIPTION_COMPARISONS_ENABLED === '1';
+  const repository = await createMongoRecordingRepository(database, autoCompare);
   const transcriptionJobs = await createMongoTranscriptionRepository(database);
   const transcriptComparisons = new MongoTranscriptionComparisonRepository(database);
   await transcriptComparisons.initialize();
@@ -47,7 +48,7 @@ async function start(): Promise<void> {
   await adminAuth.initialize();
   const storage = createRecordingStorage(readStorageConfig());
   const fileProvider = new OpenAIAudioTranscriptionProvider();
-  const comparisonWorker = Bun.env.TRANSCRIPTION_COMPARISONS_ENABLED === '1'
+  const comparisonWorker = autoCompare
     ? new TranscriptionComparisonWorker(transcriptComparisons, repository, transcriptionJobs, storage, diarized, fileProvider)
     : undefined;
   const denoiseConfig = readDenoiseConfig();
@@ -134,13 +135,19 @@ async function start(): Promise<void> {
   void drainTranscriptionQueue();
   const transcriptionInterval = setInterval(() => { void drainTranscriptionQueue(); }, 60_000);
   const comparisonShutdown = new AbortController();
+  let comparisonSchedule: Promise<void> | undefined;
   let comparisonDrain: Promise<void> | undefined;
   const pollComparisons = () => {
-    if (!comparisonWorker || comparisonDrain) return;
-    comparisonDrain = (async () => {
-      while (await comparisonWorker.runNext(comparisonShutdown.signal)) { /* Drain available comparisons serially. */ }
-    })().catch(() => console.error('Could not drain the transcription comparison queue.'))
-      .finally(() => { comparisonDrain = undefined; });
+    if (!comparisonWorker || comparisonSchedule) return;
+    comparisonSchedule = comparisonWorker.enqueuePending(repository, comparisonShutdown.signal)
+      .catch(() => console.error('Could not scan for automatic transcription comparisons.'))
+      .then(() => {
+        if (comparisonDrain || comparisonShutdown.signal.aborted) return;
+        comparisonDrain = (async () => {
+          while (await comparisonWorker.runNext(comparisonShutdown.signal)) { /* Drain available comparisons serially. */ }
+        })().catch(() => console.error('Could not drain the transcription comparison queue.'))
+          .finally(() => { comparisonDrain = undefined; });
+      }).finally(() => { comparisonSchedule = undefined; });
   };
   const comparisonInterval = comparisonWorker ? setInterval(pollComparisons, 3_000) : undefined;
   pollComparisons();
@@ -148,6 +155,7 @@ async function start(): Promise<void> {
     clearInterval(transcriptionInterval);
     clearInterval(comparisonInterval);
     comparisonShutdown.abort();
+    await comparisonSchedule;
     await comparisonDrain;
     await mongoClient.close();
   });
