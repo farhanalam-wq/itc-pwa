@@ -293,7 +293,9 @@ const comparisonSchema = t.Object({
     provider: comparisonProviderSchema, model: t.String(),
     state: t.UnionEnum(['queued', 'processing', 'completed', 'partial', 'failed']),
     elapsedMs: t.Optional(t.Number()), errorMessage: t.Optional(t.String()), retryable: t.Optional(t.Boolean()),
-    results: t.Record(t.String(), t.Object({ state: t.UnionEnum(['text', 'empty', 'failed']), text: t.Optional(t.String()) }))
+    results: t.Record(t.String(), t.Object({
+      state: t.UnionEnum(['text', 'empty', 'failed']), text: t.Optional(t.String()), errorMessage: t.Optional(t.String())
+    }))
   })),
   errorMessage: t.Optional(t.String()), retryable: t.Optional(t.Boolean())
 });

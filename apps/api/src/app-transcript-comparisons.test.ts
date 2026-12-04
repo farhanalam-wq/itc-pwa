@@ -19,7 +19,8 @@ test('lists and starts comparisons only for admin sessions and finalized analysi
     _id: comparisonId, recordingId: recording.id, state: 'completed', createdAt: new Date(),
     artifact: { objectKey: 'synthetic-analysis', sha256: 'synthetic-hash', driver: 'local', mimeType: 'audio/wav', durationSeconds: 1 },
     runs: [{ provider: 'openai-file', model: 'gpt-transcribe', state: 'completed', results: {
-      'turn-1': { state: 'text', text: 'Synthetic speech' }
+      'turn-1': { state: 'text', text: 'Synthetic speech' },
+      'turn-2': { state: 'failed', errorMessage: 'Synthetic provider failure' }
     } }]
   };
   const app = createApp({
@@ -38,7 +39,10 @@ test('lists and starts comparisons only for admin sessions and finalized analysi
   expect(await list.json()).toMatchObject({ availableProviders: ['openai-file'], comparisons: [{ id: comparisonId }] });
   const detail = await app.handle(`${path}/${comparisonId}`, { headers });
   expect(detail.status).toBe(200);
-  expect(await detail.json()).toMatchObject({ runs: [{ results: { 'turn-1': { state: 'text', text: 'Synthetic speech' } } }] });
+  expect(await detail.json()).toMatchObject({ runs: [{ results: {
+    'turn-1': { state: 'text', text: 'Synthetic speech' },
+    'turn-2': { state: 'failed', errorMessage: 'Synthetic provider failure' }
+  } }] });
   expect((await app.handle(`/v1/recordings/other-recording/transcript-comparisons/${comparisonId}`, { headers })).status).toBe(404);
   expect((await app.handle(path, { method: 'POST', headers: { ...headers, origin: 'https://elsewhere.test' } })).status).toBe(403);
   expect((await app.handle(path, { method: 'POST', headers })).status).toBe(202);

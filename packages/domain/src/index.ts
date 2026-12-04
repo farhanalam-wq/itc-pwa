@@ -129,7 +129,7 @@ export interface TranscriptionComparisonRun {
   elapsedMs?: number;
   errorMessage?: string;
   retryable?: boolean;
-  results: Record<string, { state: 'text' | 'empty' | 'failed'; text?: string }>;
+  results: Record<string, { state: 'text' | 'empty' | 'failed'; text?: string; errorMessage?: string }>;
 }
 
 export interface TranscriptionComparison {

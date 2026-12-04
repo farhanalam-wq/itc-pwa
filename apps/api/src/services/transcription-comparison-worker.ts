@@ -4,7 +4,7 @@ import type { RecordingRepository } from '../repositories/demo-repository';
 import type { MongoRecordingRepository } from '../repositories/mongo-recording-repository';
 import type { ComparisonArtifact, ComparisonDocument, MongoTranscriptionComparisonRepository } from '../repositories/mongo-transcription-comparison-repository';
 import type { TranscriptionJobRepository } from '../repositories/mongo-transcription-repository';
-import { GEMINI_LIVE_TRANSCRIPTION_MODEL, transcribeGeminiLive } from '../prototypes/gemini-live-transcription';
+import { GEMINI_LIVE_TRANSCRIPTION_MODEL, GeminiMissingFinalError, transcribeGeminiLive } from '../prototypes/gemini-live-transcription';
 import { OPENAI_LIVE_SAMPLE_RATE, OPENAI_LIVE_TRANSCRIPTION_MODEL, transcribeOpenAIRealtime } from '../prototypes/openai-realtime-transcription';
 import { BYTES_PER_MS, SAMPLE_RATE, TRANSCRIPTION_CLIP_VERSION, wavFromPcm } from './diarization-audio';
 import type { DiarizedTranscriptionPipeline } from './diarized-transcription';
@@ -45,7 +45,8 @@ export class TranscriptionComparisonWorker {
     private readonly transcripts: Pick<TranscriptionJobRepository, 'get'>,
     private readonly storage: Pick<RecordingObjectStorage, 'readFinal'>,
     private readonly diarized: Pick<DiarizedTranscriptionPipeline, 'prepareClips'>,
-    private readonly fileProvider: AudioTranscriptionProvider
+    private readonly fileProvider: AudioTranscriptionProvider,
+    private readonly geminiProvider: typeof transcribeGeminiLive = transcribeGeminiLive
   ) {}
 
   providers() {
@@ -174,19 +175,34 @@ export class TranscriptionComparisonWorker {
             text = await transcribeOpenAIRealtime(clipAudio, deadline, undefined, ['en', 'hi', 'bn']);
             break;
           case 'gemini-live':
-            text = await transcribeGeminiLive(clipAudio, deadline, undefined, ['en-IN', 'hi-IN', 'bn-IN']);
+            try {
+              text = await this.geminiProvider(clipAudio, deadline, undefined, ['en-IN', 'hi-IN', 'bn-IN']);
+            } catch (error) {
+              signal.throwIfAborted();
+              if (!(error instanceof GeminiMissingFinalError)) throw error;
+              run.results[clip.id] = { state: 'failed', errorMessage: error.message };
+              currentClip = undefined;
+              await save();
+              continue;
+            }
             break;
         }
         if (text.length > MAX_CLIP_TEXT_LENGTH) throw new AudioTranscriptionError('transcription_failed', 'The provider returned an oversized result.');
         run.results[clip.id] = text.trim() ? { state: 'text', text } : { state: 'empty' };
+        currentClip = undefined;
         await save();
       }
-      run.state = 'completed';
+      const failures = Object.values(run.results).filter(({ state }) => state === 'failed');
+      run.state = !failures.length ? 'completed' : failures.length === clips.length ? 'failed' : 'partial';
+      if (failures.length) {
+        run.errorMessage = `Gemini Live returned no final transcript for ${failures.length} ${failures.length === 1 ? 'clip' : 'clips'}.`;
+        run.retryable = true;
+      }
     } catch (error) {
       signal.throwIfAborted();
-      if (currentClip) run.results[currentClip] = { state: 'failed' };
-      run.state = Object.values(run.results).some(({ state }) => state !== 'failed') ? 'partial' : 'failed';
       run.errorMessage = error instanceof AudioTranscriptionError ? error.message : 'The provider did not complete this run.';
+      if (currentClip) run.results[currentClip] = { state: 'failed', errorMessage: run.errorMessage };
+      run.state = Object.values(run.results).some(({ state }) => state !== 'failed') ? 'partial' : 'failed';
       run.retryable = error instanceof AudioTranscriptionError ? error.retryable : true;
     }
     run.elapsedMs = (run.elapsedMs ?? 0) + Math.round(performance.now() - started);
