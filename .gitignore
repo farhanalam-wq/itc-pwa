@@ -12,3 +12,7 @@ test-results
 certs/
 apps/api/uploads/
 apps/api/var/
+
+# Python bytecode
+__pycache__/
+*.pyc
