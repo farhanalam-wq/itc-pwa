@@ -1,0 +1,60 @@
+# Server denoising setup
+
+Server-authoritative denoising makes the API responsible for the 48 kHz analysis copy that is sent to pyannote and the transcription provider. The phone-side DeepFilterNet sidecar is optional and disabled by default. The original recording remains the durable, playable source and is never sent to pyannote.
+
+## Privacy and storage boundary
+
+- The original capture stays in object storage under the recording's `objectKey`.
+- The API decodes the original, downmixes it to 48 kHz mono, and encodes a compact Opus input before calling Modal DeepFilterNet.
+- Modal returns a 48 kHz mono Opus artifact. The API verifies its size and SHA-256, stores it under a separate analysis object key, and binds that key and hash to the transcription job.
+- Only the complete, validated analysis artifact is sent to pyannote. The original is never forwarded.
+- Once a server artifact is ready, late device uploads do not replace it. A complete device artifact that lands first is kept and server denoising is skipped.
+
+## Deploy the Modal app
+
+The app lives in `apps/api/denoise/` and is intentionally separate from the pyannote app.
+
+```bash
+cd apps/api/denoise
+modal deploy modal_app.py
+```
+
+The first deployment builds the image and downloads the pinned DeepFilterNet3 weights into the `itc-denoise-staging-models` Volume. The app uses an L4/A10 GPU with at most two containers, a 60-second scale-down window, and a 600-second timeout.
+
+Create a Modal proxy-auth token and use its key and secret as `MODAL_DENOISE_KEY` and `MODAL_DENOISE_SECRET`. The API sends them as `Modal-Key` and `Modal-Secret` headers, matching the existing pyannote integration.
+
+## Configure the API
+
+Set these values in `.env.production` (or the API environment):
+
+```bash
+SERVER_DENOISE_ENABLED=true
+MODAL_DENOISE_URL=https://<workspace>--itc-denoise-staging.modal.run
+MODAL_DENOISE_KEY=<modal proxy-auth key>
+MODAL_DENOISE_SECRET=<modal proxy-auth secret>
+SERVER_DENOISE_MAX_ATTEMPTS=5
+SERVER_DENOISE_MAX_INPUT_BYTES=27262976
+```
+
+`MODAL_DENOISE_URL` must be an HTTPS `*.modal.run` origin with no path, query, or credentials. The API logs whether server denoising is enabled at startup. If the variables are absent, the API still accepts originals and device artifacts; recordings that need a server artifact remain queued instead of being silently sent to pyannote.
+
+Retries use a 30 s, 2 min, 8 min, 30 min backoff, up to `SERVER_DENOISE_MAX_ATTEMPTS`. Permanent input failures (undecodable audio, empty audio, over ten minutes, or an oversized output) stop immediately and surface a terminal manager state.
+
+## Backfill legacy failures
+
+Recordings that failed before this pipeline existed can be reset without re-uploading or modifying the original:
+
+```bash
+cd apps/api
+bun run backfill:denoise -- --dry-run
+bun run backfill:denoise -- --limit 25
+bun run backfill:denoise -- --recording-id <recording-id>
+```
+
+The script resets matching jobs to `stage: 'preparing'` and clears the terminal error. It does not call Modal itself; the running API drains the queue on its next cycle. Use `--limit` and the built-in batch pause to keep Modal cost predictable.
+
+## Local development
+
+Without Modal credentials, leave `SERVER_DENOISE_ENABLED` unset or set it to `false`. New recordings will queue for audio preparation but cannot complete until a provider is configured. To exercise the full server path locally, deploy a staging Modal app and point `MODAL_DENOISE_URL` at it.
+
+Device denoising remains available for a fast path by setting `VITE_DEVICE_DENOISE=on` for the Field PWA. Keep it off in production until the handset fleet has been qualified; the server path is the reliability contract.

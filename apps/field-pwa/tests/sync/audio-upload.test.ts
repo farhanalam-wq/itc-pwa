@@ -109,4 +109,34 @@ describe('uploadPendingAudio', () => {
     expect(calls).toContain('sidecar:error');
     expect(calls).not.toContain('raw:error');
   });
+
+  test('uploads only the original when device denoising is off', async () => {
+    const calls: string[] = [];
+    const recording = {
+      ...readyRecording(),
+      denoisedAudioState: 'not_started' as const,
+      denoisedAudioFileName: undefined,
+      denoisedAudioMimeType: undefined,
+      denoisedAudioByteLength: undefined,
+      denoisedAudioSyncState: undefined
+    };
+    Object.assign(recordingStore, {
+      listUploadQueue: async () => [recording],
+      readAudio: async () => new File([new Uint8Array(4)], recording.fileName, { type: recording.mimeType }),
+      readDenoisedAudio: async () => { calls.push('sidecar:read'); throw new Error('no sidecar should exist'); },
+      setSyncState: async (_id: string, state: string) => { calls.push(`raw:${state}`); return recording; },
+      setDenoisedAudioSyncState: async (_id: string, state: string) => { calls.push(`sidecar:${state}`); return recording; }
+    });
+    const client = {
+      getRecordingSyncStatus: async () => ({ id: recording.id, syncState: 'queued' as const }),
+      uploadRecordingAudio: async () => { calls.push('raw:complete'); return { objectKey: 'raw-key' }; },
+      uploadRecordingAnalysisAudio: async () => { calls.push('sidecar:upload'); return { denoisedAnalysisAudio: { objectKey: 'analysis-key' } }; }
+    } as unknown as ApiClient;
+
+    const result = await uploadPendingAudio(client);
+
+    expect(result).toMatchObject({ attempted: 1, uploaded: 1, failures: [] });
+    expect(calls).toEqual(['raw:uploading', 'raw:complete', 'raw:uploaded']);
+    expect(calls).not.toContain('sidecar:upload');
+  });
 });

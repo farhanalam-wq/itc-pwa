@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test';
-import type { RecordingMetadata } from '@itc/domain';
+import type { AnalysisState, RecordingMetadata } from '@itc/domain';
 import type { RecordingRepository } from '../repositories/demo-repository';
 import type { TranscriptionJob, TranscriptionJobRepository } from '../repositories/mongo-transcription-repository';
 import type { RecordingObjectStorage } from './storage/recording-storage';
 import type { DiarizedTranscriptionPipeline } from './diarized-transcription';
 import type { AudioTranscriptionProvider } from './openai-transcription';
 import { OpenAITranscriptionWorker } from './openai-transcription-worker';
+import { DenoiseError, type DenoiseProvider } from './denoise';
 
 const now = new Date().toISOString();
   const denoisedAudio = {
@@ -157,4 +158,281 @@ test('queues raw-only legacy recordings for server denoising without a device ar
   const job = await worker.enqueue(recording.id);
   expect(job.state).toBe('queued');
   expect(enqueuedArtifact).toBeUndefined();
+});
+
+function pipelineFixture(options: {
+  denoise?: DenoiseProvider;
+  prepareDenoiseInput?: () => Promise<{
+    bytes: Uint8Array<ArrayBuffer>;
+    mimeType: string;
+    durationSeconds: number;
+    sha256: string;
+  }>;
+}) {
+  const recordingId = 'synthetic-pipeline-recording';
+  let job: TranscriptionJob = {
+    recordingId,
+    state: 'processing',
+    provider: 'openai',
+    model: 'gpt-transcribe',
+    attempts: 1,
+    createdAt: now,
+    updatedAt: now
+  };
+  let recording: RecordingMetadata = {
+    id: recordingId,
+    startedAt: now,
+    durationSeconds: 1,
+    mimeType: 'audio/webm',
+    byteLength: 4,
+    syncState: 'uploaded',
+    analysisState: 'not_started',
+    storageDriver: 'local',
+    objectKey: 'local-recordings/synthetic-pipeline-recording.webm'
+  };
+  const analysisStates: AnalysisState[] = [];
+  const stored = {
+    driver: 'local' as const,
+    objectKey: 'local-recordings/synthetic-pipeline-recording.analysis.ogg',
+    byteLength: 3,
+    mimeType: 'audio/ogg',
+    sha256: 'b'.repeat(64)
+  };
+  let transcriptBytes: number[] = [];
+  let diarizedCalls = 0;
+  let denoiseCalls = 0;
+
+  const jobs = {
+    claimNext: async () => job,
+    checkpoint: async (_recordingId: string, _attempt: number, update: Partial<TranscriptionJob>) => {
+      job = { ...job, ...update };
+      return true;
+    },
+    markCompleted: async (input: Parameters<TranscriptionJobRepository['markCompleted']>[0]) => {
+      job = {
+        ...job,
+        state: 'completed',
+        transcriptText: input.transcriptText,
+        turns: input.turns,
+        diarizer: input.diarizer,
+        completedAt: now
+      };
+      return job;
+    },
+    markFailed: async (input: Parameters<TranscriptionJobRepository['markFailed']>[0]) => {
+      job = {
+        ...job,
+        state: 'failed',
+        errorCode: input.errorCode,
+        errorMessage: input.errorMessage,
+        retryable: input.retryable
+      };
+      return job;
+    },
+    scheduleRetry: async (input: Parameters<TranscriptionJobRepository['scheduleRetry']>[0]) => {
+      job = {
+        ...job,
+        state: 'queued',
+        lastErrorStage: input.stage,
+        nextAttemptAt: input.nextAttemptAt.toISOString(),
+        errorCode: input.errorCode
+      };
+      return job;
+    },
+    get: async () => job,
+    enqueue: async () => job,
+    delete: async () => undefined,
+    retry: async () => job,
+    reprocess: async () => job
+  } as unknown as TranscriptionJobRepository;
+
+  const repository = {
+    getRecording: async () => recording,
+    beginServerDenoise: async () => {
+      recording = {
+        ...recording,
+        denoisedAnalysisAudio: { state: 'queued', source: 'server', syncState: 'queued' }
+      };
+      return recording;
+    },
+    setServerDenoiseState: async (_id: string, state: RecordingMetadata['analysisState'] & string, update?: { errorCode?: string }) => {
+      recording = {
+        ...recording,
+        denoisedAnalysisAudio: {
+          ...(recording.denoisedAnalysisAudio ?? {}),
+          state: state as NonNullable<RecordingMetadata['denoisedAnalysisAudio']>['state'],
+          source: 'server',
+          syncState: state === 'ready' ? 'uploaded' : 'queued',
+          ...(update?.errorCode ? { errorCode: update.errorCode } : {})
+        }
+      };
+      return true;
+    },
+    completeServerDenoisedAnalysisAudio: async (
+      _id: string,
+      completed: typeof stored,
+      metadata: { sampleRateHz: number; durationSeconds: number; model: string; modelVersion: string }
+    ) => {
+      recording = {
+        ...recording,
+        denoisedAnalysisAudio: {
+          state: 'ready',
+          source: 'server',
+          syncState: 'uploaded',
+          objectKey: completed.objectKey,
+          byteLength: completed.byteLength,
+          mimeType: completed.mimeType,
+          sha256: completed.sha256,
+          ...metadata
+        }
+      };
+      return recording;
+    },
+    transitionAnalysisState: async (_id: string, next: AnalysisState) => {
+      analysisStates.push(next);
+      recording = { ...recording, analysisState: next };
+      return true;
+    },
+    transitionConversationAnalysisState: async () => true
+  } as unknown as RecordingRepository;
+
+  const storage = {
+    readFinal: async (objectKey: string) => objectKey === stored.objectKey
+      ? new Uint8Array([9, 9, 9])
+      : new Uint8Array([1, 2, 3, 4]),
+    putFinal: async () => stored,
+    deleteFinal: async () => undefined
+  } as unknown as RecordingObjectStorage;
+
+  const denoise: DenoiseProvider = {
+    run: async (_input, runOptions) => {
+      denoiseCalls += 1;
+      await runOptions?.onJobId?.('fc-synthetic-job');
+      return {
+        bytes: new Uint8Array([7, 7, 7]),
+        mimeType: 'audio/ogg',
+        sha256: stored.sha256,
+        byteLength: stored.byteLength,
+        durationSeconds: 1,
+        sampleRateHz: 48_000,
+        model: 'DeepFilterNet3',
+        modelVersion: 'test-version',
+        jobId: 'fc-synthetic-job'
+      };
+    },
+    ...options.denoise
+  };
+
+  const diarized = {
+    async transcribe({ bytes, checkpoint }: {
+      bytes: Uint8Array;
+      checkpoint?: (stage: 'diarizing' | 'transcribing') => Promise<void>;
+    }) {
+      diarizedCalls += 1;
+      transcriptBytes = [...bytes];
+      await checkpoint?.('diarizing');
+      await checkpoint?.('transcribing');
+      return {
+        text: 'Speaker 1: synthetic words',
+        turns: [{ id: 'turn-1', speaker: 'Speaker 1', startMs: 0, endMs: 1000, text: 'synthetic words', overlapsSpeech: false }],
+        diarizer: { model: 'pyannote/speaker-diarization-community-1', revision: 'synthetic-revision' },
+        languageCodes: ['en'],
+        model: 'gpt-transcribe'
+      };
+    }
+  } as unknown as DiarizedTranscriptionPipeline;
+
+  const worker = new OpenAITranscriptionWorker(
+    jobs,
+    repository,
+    storage,
+    { transcribe: async () => { throw new Error('The whole-file fallback must not run.'); } } as AudioTranscriptionProvider,
+    diarized,
+    {
+      denoise,
+      prepareDenoiseInput: options.prepareDenoiseInput ?? (async () => ({
+        bytes: new Uint8Array([1, 2, 3, 4]),
+        mimeType: 'audio/ogg',
+        durationSeconds: 1,
+        sha256: 'c'.repeat(64)
+      }))
+    }
+  );
+
+  return {
+    worker,
+    getRecording: () => recording,
+    getJob: () => job,
+    analysisStates,
+    getTranscriptBytes: () => transcriptBytes,
+    getDiarizedCalls: () => diarizedCalls,
+    getDenoiseCalls: () => denoiseCalls
+  };
+}
+
+test('prepares and denoises a raw-only recording before diarization', async () => {
+  const fixture = pipelineFixture({});
+  const result = await fixture.worker.runNext('synthetic-pipeline-recording');
+
+  expect(result.state).toBe('completed');
+  expect(fixture.getDenoiseCalls()).toBe(1);
+  expect(fixture.getDiarizedCalls()).toBe(1);
+  expect(fixture.getTranscriptBytes()).toEqual([9, 9, 9]);
+  expect(fixture.analysisStates).toEqual(['preparing', 'denoising', 'transcribing', 'ready']);
+  expect(fixture.getRecording().denoisedAnalysisAudio).toMatchObject({
+    state: 'ready',
+    source: 'server',
+    syncState: 'uploaded',
+    sampleRateHz: 48_000,
+    model: 'DeepFilterNet3'
+  });
+  expect(fixture.getJob()).toMatchObject({
+    state: 'completed',
+    stage: 'transcribing',
+    analysisAudioSource: 'server',
+    analysisAudioObjectKey: 'local-recordings/synthetic-pipeline-recording.analysis.ogg'
+  });
+});
+
+test('schedules a retry when server denoising fails transiently', async () => {
+  const fixture = pipelineFixture({
+    denoise: {
+      run: async () => {
+        throw new DenoiseError('denoise_unavailable', 'Modal is temporarily unavailable.', true);
+      }
+    }
+  });
+  const result = await fixture.worker.runNext('synthetic-pipeline-recording');
+
+  expect(result.state).toBe('retrying');
+  expect(fixture.getDiarizedCalls()).toBe(0);
+  expect(fixture.getRecording().denoisedAnalysisAudio).toMatchObject({
+    state: 'queued',
+    source: 'server',
+    errorCode: 'denoise_unavailable'
+  });
+  expect(fixture.getJob()).toMatchObject({
+    state: 'queued',
+    lastErrorStage: 'denoising',
+    errorCode: 'denoise_unavailable'
+  });
+  expect(fixture.analysisStates).not.toContain('error');
+});
+
+test('fails permanently without denoising when the original cannot be prepared', async () => {
+  const fixture = pipelineFixture({
+    prepareDenoiseInput: async () => {
+      throw new DenoiseError('unsupported_audio_format', 'The original could not be decoded.', false);
+    }
+  });
+  const result = await fixture.worker.runNext('synthetic-pipeline-recording');
+
+  expect(result.state).toBe('failed');
+  expect(fixture.getDenoiseCalls()).toBe(0);
+  expect(fixture.getDiarizedCalls()).toBe(0);
+  expect(fixture.analysisStates).toEqual(['preparing', 'error']);
+  expect(fixture.getRecording().denoisedAnalysisAudio).toMatchObject({
+    state: 'failed',
+    errorCode: 'unsupported_audio_format'
+  });
 });
