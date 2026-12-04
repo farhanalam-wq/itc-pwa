@@ -11,7 +11,8 @@ export async function transcribeOpenAIRealtime(
   signal: AbortSignal,
   connect: () => RealtimeConnection = () => new OpenAIRealtimeWebSocket(
     { intent: 'transcription' }, new OpenAI({ apiKey: Bun.env.OPENAI_API_KEY?.trim() })
-  )
+  ),
+  languages = ['en']
 ): Promise<string> {
   // Realtime commits require at least 100 ms of mono PCM16 audio.
   const frameBytes = OPENAI_LIVE_SAMPLE_RATE * 2 / 10;
@@ -46,7 +47,7 @@ export async function transcribeOpenAIRealtime(
           type: 'transcription',
           audio: { input: {
             format: { type: 'audio/pcm', rate: OPENAI_LIVE_SAMPLE_RATE },
-            transcription: { model: OPENAI_LIVE_TRANSCRIPTION_MODEL, languages: ['en'] },
+            transcription: { model: OPENAI_LIVE_TRANSCRIPTION_MODEL, languages },
             turn_detection: null
           } }
         }

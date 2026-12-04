@@ -7,7 +7,10 @@ import type {
   RecordingConversationAnalysis,
   RecordingMetadata,
   RecordingTranscript,
-  SyncState
+  SyncState,
+  TranscriptionComparison,
+  TranscriptionComparisonList,
+  TranscriptionComparisonProvider
 } from '@itc/domain';
 export type { ManualTranscriptAnalysis } from '@itc/domain';
 export type { RecordingTranscript } from '@itc/domain';
@@ -150,6 +153,10 @@ export interface ApiClient {
   reprocessRecordingTranscription(recordingId: string): Promise<RecordingTranscript>;
   getRecordingTranscript(recordingId: string): Promise<RecordingTranscript>;
   retryRecordingTranscription(recordingId: string): Promise<RecordingTranscript>;
+  listTranscriptionComparisons(recordingId: string): Promise<TranscriptionComparisonList>;
+  startTranscriptionComparison(recordingId: string): Promise<TranscriptionComparison>;
+  getTranscriptionComparison(recordingId: string, comparisonId: string): Promise<TranscriptionComparison>;
+  retryTranscriptionComparisonRun(recordingId: string, comparisonId: string, provider: TranscriptionComparisonProvider): Promise<TranscriptionComparison>;
   retryRecordingAnalysisAudio(recordingId: string): Promise<RecordingMetadata>;
   getRecordingSyncStatus(recordingId: string): Promise<RecordingSyncStatus>;
   listRecordings(query?: ListRecordingsQuery): Promise<RecordingPage>;
@@ -289,6 +296,19 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     ),
     retryRecordingTranscription: (recordingId) => request<RecordingTranscript>(
       '/v1/recordings/' + encodeURIComponent(recordingId) + '/transcript/retry',
+      { method: 'POST' }
+    ),
+    listTranscriptionComparisons: (recordingId) => request<TranscriptionComparisonList>(
+      `/v1/recordings/${encodeURIComponent(recordingId)}/transcript-comparisons`
+    ),
+    startTranscriptionComparison: (recordingId) => request<TranscriptionComparison>(
+      `/v1/recordings/${encodeURIComponent(recordingId)}/transcript-comparisons`, { method: 'POST' }
+    ),
+    getTranscriptionComparison: (recordingId, comparisonId) => request<TranscriptionComparison>(
+      `/v1/recordings/${encodeURIComponent(recordingId)}/transcript-comparisons/${encodeURIComponent(comparisonId)}`
+    ),
+    retryTranscriptionComparisonRun: (recordingId, comparisonId, provider) => request<TranscriptionComparison>(
+      `/v1/recordings/${encodeURIComponent(recordingId)}/transcript-comparisons/${encodeURIComponent(comparisonId)}/runs/${encodeURIComponent(provider)}/retry`,
       { method: 'POST' }
     ),
     retryRecordingAnalysisAudio: (recordingId) => request<RecordingMetadata>(

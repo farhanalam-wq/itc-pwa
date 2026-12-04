@@ -1,4 +1,5 @@
 import { Elysia, t } from 'elysia';
+import { transcriptionComparisonProviders } from '@itc/domain';
 import type {
   AnalysisState,
   ManualTranscriptAnalysis,
@@ -27,6 +28,8 @@ import { LocalRecordingStorage, RECORDING_UPLOAD_CHUNK_BYTES, UploadStagingError
 import { createRecordingStorage, type RecordingObjectStorage } from './services/storage/recording-storage';
 import { readStorageConfig } from './services/storage/config';
 import type { TranscriptionJobRepository } from './repositories/mongo-transcription-repository';
+import { publicComparison, type MongoTranscriptionComparisonRepository } from './repositories/mongo-transcription-comparison-repository';
+import { comparisonArtifact, type TranscriptionComparisonWorker } from './services/transcription-comparison-worker';
 import type { OpenAITranscriptionWorker } from './services/openai-transcription-worker';
 import { OPENAI_TRANSCRIPTION_MODEL, readOpenAITranscriptionConfig } from './services/openai-transcription';
 import type { ConversationAnalysisWorker } from './services/conversation-analysis-worker';
@@ -277,6 +280,24 @@ const createRecordingBody = t.Object({
 });
 
 const recordingParams = t.Object({ recordingId: t.String({ minLength: 1, maxLength: 128 }) });
+const comparisonProviderSchema = t.UnionEnum(transcriptionComparisonProviders);
+const comparisonIdSchema = t.String({ pattern: '^[a-f0-9]{64}$' });
+const comparisonParams = t.Object({ ...recordingParams.properties, comparisonId: comparisonIdSchema });
+const comparisonStateSchema = t.UnionEnum(['queued', 'processing', 'completed', 'failed', 'stale']);
+const comparisonSummarySchema = t.Object({ id: comparisonIdSchema, state: comparisonStateSchema, createdAt: t.String() });
+const comparisonSchema = t.Object({
+  ...comparisonSummarySchema.properties,
+  recordingId: t.String(),
+  clips: t.Optional(t.Array(t.Object({ id: t.String(), speaker: t.String(), startMs: t.Integer(), endMs: t.Integer(), overlapsSpeech: t.Boolean() }))),
+  runs: t.Array(t.Object({
+    provider: comparisonProviderSchema, model: t.String(),
+    state: t.UnionEnum(['queued', 'processing', 'completed', 'partial', 'failed']),
+    elapsedMs: t.Optional(t.Number()), errorMessage: t.Optional(t.String()), retryable: t.Optional(t.Boolean()),
+    results: t.Record(t.String(), t.Object({ state: t.UnionEnum(['text', 'empty', 'failed']), text: t.Optional(t.String()) }))
+  })),
+  errorMessage: t.Optional(t.String()), retryable: t.Optional(t.Boolean())
+});
+const comparisonListSchema = t.Object({ availableProviders: t.Array(comparisonProviderSchema), comparisons: t.Array(comparisonSummarySchema) });
 const recordingAudioQuery = t.Object({ artifact: t.Optional(t.Union([t.Literal('original'), t.Literal('denoised')])) });
 const recordingChunkParams = t.Object({ recordingId: t.String({ minLength: 1, maxLength: 128 }), chunkIndex: t.Numeric({ minimum: 0 }), chunkCount: t.Numeric({ minimum: 1 }) });
 const visitParams = t.Object({ visitId: t.String({ minLength: 1, maxLength: 128 }) });
@@ -439,6 +460,8 @@ export interface CreateAppOptions {
   transcriptionJobs?: TranscriptionJobRepository;
   conversationAnalyses?: MongoConversationAnalysisRepository;
   conversationAnalysisWorker?: ConversationAnalysisWorker;
+  transcriptComparisons?: MongoTranscriptionComparisonRepository;
+  comparisonWorker?: TranscriptionComparisonWorker;
 }
 
 /**
@@ -456,7 +479,9 @@ export function createApp(options: CreateAppOptions = {}) {
     transcriptionWorker,
     transcriptionJobs,
     conversationAnalyses,
-    conversationAnalysisWorker
+    conversationAnalysisWorker,
+    transcriptComparisons,
+    comparisonWorker
   } = options;
   const managerOrigin = readManagerOrigin();
   const sessionCookieSchema = t.Object({
@@ -1028,6 +1053,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
       const id = params.recordingId;
       try {
+        await transcriptComparisons?.deleteRecording(id);
         const recording = await repository.getRecording(id);
         if (recording) {
           if (recording.objectKey && recording.storageDriver) {
@@ -1044,6 +1070,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
         await transcriptionJobs?.delete(id);
         await conversationAnalyses?.delete(id);
+        await transcriptComparisons?.deleteRecording(id);
         return { ok: true };
       } catch (error) {
         console.error('Recording deletion failed:', error instanceof Error ? error.name : 'UnknownError');
@@ -1214,6 +1241,73 @@ export function createApp(options: CreateAppOptions = {}) {
         console.error(`Could not reprocess recording ${recording.id}:`, error);
       });
       return transcriptFor(recording.id, recording);
+    })
+    .get('/v1/recordings/:recordingId/transcript-comparisons', {
+      params: recordingParams,
+      response: { 200: comparisonListSchema, 401: errorSchema, 404: errorSchema, 503: errorSchema }
+    }, async ({ params, request, status }) => {
+      if (!adminAuth) return status(503, unavailableAuth);
+      if (!await hasAdminSession(request)) return status(401, unauthorizedAdmin);
+      if (!await repository.getRecording(params.recordingId)) return status(404, { code: 'recording_not_found', message: 'Recording not found.' });
+      const comparisons = await transcriptComparisons?.list(params.recordingId) ?? [];
+      return {
+        availableProviders: comparisonWorker?.providers().map(({ provider }) => provider) ?? [],
+        comparisons: comparisons.map(({ _id, state, createdAt }) => ({ id: _id, state, createdAt: createdAt.toISOString() }))
+      };
+    })
+    .post('/v1/recordings/:recordingId/transcript-comparisons', {
+      params: recordingParams,
+      response: { 202: comparisonSchema, 401: errorSchema, 403: errorSchema, 404: errorSchema, 409: errorSchema, 503: errorSchema }
+    }, async ({ params, request, status }) => {
+      if (!adminAuth) return status(503, unavailableAuth);
+      if (!await hasAdminSession(request)) return status(401, unauthorizedAdmin);
+      if (!isAllowedManagerOrigin(request, managerOrigin)) return status(403, { code: 'admin_origin_rejected', message: 'The administrator request origin is not allowed.' });
+      if (!transcriptComparisons || !comparisonWorker) return status(503, { code: 'comparison_unavailable', message: 'Transcription comparisons are disabled.' });
+      const recording = await repository.getRecording(params.recordingId);
+      if (!recording) return status(404, { code: 'recording_not_found', message: 'Recording not found.' });
+      const artifact = comparisonArtifact(recording);
+      if (!artifact) return status(409, { code: 'analysis_audio_unavailable', message: 'Comparison requires a complete denoised analysis copy.' });
+      const comparison = await transcriptComparisons.enqueue(recording.id, artifact, comparisonWorker.providers());
+      if (!await repository.getRecording(recording.id)) {
+        await transcriptComparisons.deleteRecording(recording.id);
+        return status(404, { code: 'recording_not_found', message: 'Recording not found.' });
+      }
+      return status(202, publicComparison(comparison));
+    })
+    .get('/v1/recordings/:recordingId/transcript-comparisons/:comparisonId', {
+      params: comparisonParams,
+      response: { 200: comparisonSchema, 401: errorSchema, 404: errorSchema, 503: errorSchema }
+    }, async ({ params, request, status }) => {
+      if (!adminAuth) return status(503, unavailableAuth);
+      if (!await hasAdminSession(request)) return status(401, unauthorizedAdmin);
+      const recording = await repository.getRecording(params.recordingId);
+      const comparison = recording && await transcriptComparisons?.get(params.recordingId, params.comparisonId);
+      if (!comparison) return status(404, { code: 'comparison_not_found', message: 'Comparison not found.' });
+      const current = comparisonArtifact(recording);
+      if (current?.objectKey !== comparison.artifact.objectKey || current.sha256 !== comparison.artifact.sha256) {
+        return publicComparison({ ...comparison, state: 'stale', retryable: false, errorMessage: 'The analysis audio has changed.' });
+      }
+      return publicComparison(comparison);
+    })
+    .post('/v1/recordings/:recordingId/transcript-comparisons/:comparisonId/runs/:provider/retry', {
+      params: t.Object({ ...comparisonParams.properties, provider: comparisonProviderSchema }),
+      response: { 202: comparisonSchema, 401: errorSchema, 403: errorSchema, 404: errorSchema, 409: errorSchema, 503: errorSchema }
+    }, async ({ params, request, status }) => {
+      if (!adminAuth) return status(503, unavailableAuth);
+      if (!await hasAdminSession(request)) return status(401, unauthorizedAdmin);
+      if (!isAllowedManagerOrigin(request, managerOrigin)) return status(403, { code: 'admin_origin_rejected', message: 'The administrator request origin is not allowed.' });
+      if (!transcriptComparisons || !comparisonWorker) return status(503, { code: 'comparison_unavailable', message: 'Transcription comparisons are disabled.' });
+      const recording = await repository.getRecording(params.recordingId);
+      const comparison = recording && await transcriptComparisons.get(params.recordingId, params.comparisonId);
+      if (!comparison) return status(404, { code: 'comparison_not_found', message: 'Comparison not found.' });
+      const current = comparisonArtifact(recording);
+      if (current?.objectKey !== comparison.artifact.objectKey || current.sha256 !== comparison.artifact.sha256
+        || !comparisonWorker.providers().some(({ provider }) => provider === params.provider)) {
+        return status(409, { code: 'comparison_unavailable', message: 'The original analysis audio or selected provider is unavailable.' });
+      }
+      const retry = await transcriptComparisons.retry(params.recordingId, params.comparisonId, params.provider);
+      if (!retry) return status(409, { code: 'comparison_not_retryable', message: 'This comparison run cannot be retried.' });
+      return status(202, publicComparison(retry));
     })
     .get('/v1/recordings/:recordingId/conversation-analysis', {
       params: recordingParams,

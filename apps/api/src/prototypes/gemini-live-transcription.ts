@@ -14,7 +14,8 @@ function connectGemini(params: LiveConnectParameters): Promise<LiveConnection> {
 export async function transcribeGeminiLive(
   pcm: Uint8Array,
   signal: AbortSignal,
-  connect: (params: LiveConnectParameters) => Promise<LiveConnection> = connectGemini
+  connect: (params: LiveConnectParameters) => Promise<LiveConnection> = connectGemini,
+  languageCodes = ['en-US']
 ): Promise<string> {
   if (pcm.length === 0 || pcm.length % 2 !== 0) throw new Error('Gemini Live requires complete PCM16 samples.');
   signal.throwIfAborted();
@@ -34,7 +35,7 @@ export async function transcribeGeminiLive(
           model: GEMINI_LIVE_TRANSCRIPTION_MODEL,
           config: {
             responseModalities: [Modality.TEXT],
-            inputAudioTranscription: { mode: AudioTranscriptionConfigMode.VERBATIM, languageCodes: ['en-US'] },
+            inputAudioTranscription: { mode: AudioTranscriptionConfigMode.VERBATIM, languageCodes },
             realtimeInputConfig: { automaticActivityDetection: { disabled: true } }
           },
           callbacks: {

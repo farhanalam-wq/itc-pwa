@@ -3,12 +3,14 @@ import { createApp } from './app';
 import { MongoAdminAuthService } from './auth/admin-auth';
 import { createMongoRecordingRepository } from './repositories/mongo-recording-repository';
 import { createMongoTranscriptionRepository } from './repositories/mongo-transcription-repository';
+import { MongoTranscriptionComparisonRepository } from './repositories/mongo-transcription-comparison-repository';
 import { createMongoConversationAnalysisRepository } from './repositories/mongo-conversation-analysis-repository';
 import { DiarizedTranscriptionPipeline } from './services/diarized-transcription';
 import { ModalDiarizationClient, readModalDiarizationConfig } from './services/modal-diarization';
 import { ModalDenoiseClient } from './services/modal-denoise';
 import { DisabledDenoiseProvider, readDenoiseConfig } from './services/denoise';
 import { OpenAITranscriptionWorker } from './services/openai-transcription-worker';
+import { TranscriptionComparisonWorker } from './services/transcription-comparison-worker';
 import { ConversationAnalysisWorker } from './services/conversation-analysis-worker';
 import { OpenAIConversationAnalyzer } from './services/openai-conversation-analysis';
 import { OpenAIAudioTranscriptionProvider, readOpenAITranscriptionConfig } from './services/openai-transcription';
@@ -36,12 +38,18 @@ async function start(): Promise<void> {
   const database = mongoClient.db(mongo.database);
   const repository = await createMongoRecordingRepository(database);
   const transcriptionJobs = await createMongoTranscriptionRepository(database);
+  const transcriptComparisons = new MongoTranscriptionComparisonRepository(database);
+  await transcriptComparisons.initialize();
   const conversationAnalyses = await createMongoConversationAnalysisRepository(database);
   const adminAuth = new MongoAdminAuthService(database, {
     cookieSecure: Bun.env.NODE_ENV === 'production'
   });
   await adminAuth.initialize();
   const storage = createRecordingStorage(readStorageConfig());
+  const fileProvider = new OpenAIAudioTranscriptionProvider();
+  const comparisonWorker = Bun.env.TRANSCRIPTION_COMPARISONS_ENABLED === '1'
+    ? new TranscriptionComparisonWorker(transcriptComparisons, repository, transcriptionJobs, storage, diarized, fileProvider)
+    : undefined;
   const denoiseConfig = readDenoiseConfig();
   const denoise = denoiseConfig ? new ModalDenoiseClient(denoiseConfig) : new DisabledDenoiseProvider();
   if (denoiseConfig) {
@@ -53,7 +61,7 @@ async function start(): Promise<void> {
     transcriptionJobs,
     repository,
     storage,
-    new OpenAIAudioTranscriptionProvider(),
+    fileProvider,
     diarized,
     {
       denoise,
@@ -73,7 +81,9 @@ async function start(): Promise<void> {
     transcriptionWorker,
     transcriptionJobs,
     conversationAnalyses,
-    conversationAnalysisWorker
+    conversationAnalysisWorker,
+    transcriptComparisons,
+    comparisonWorker
   });
 
   let draining = false;
@@ -123,8 +133,22 @@ async function start(): Promise<void> {
   };
   void drainTranscriptionQueue();
   const transcriptionInterval = setInterval(() => { void drainTranscriptionQueue(); }, 60_000);
+  const comparisonShutdown = new AbortController();
+  let comparisonDrain: Promise<void> | undefined;
+  const pollComparisons = () => {
+    if (!comparisonWorker || comparisonDrain) return;
+    comparisonDrain = (async () => {
+      while (await comparisonWorker.runNext(comparisonShutdown.signal)) { /* Drain available comparisons serially. */ }
+    })().catch(() => console.error('Could not drain the transcription comparison queue.'))
+      .finally(() => { comparisonDrain = undefined; });
+  };
+  const comparisonInterval = comparisonWorker ? setInterval(pollComparisons, 3_000) : undefined;
+  pollComparisons();
   app.onStop(async () => {
     clearInterval(transcriptionInterval);
+    clearInterval(comparisonInterval);
+    comparisonShutdown.abort();
+    await comparisonDrain;
     await mongoClient.close();
   });
   app.listen(port);

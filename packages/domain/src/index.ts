@@ -119,6 +119,35 @@ export interface RecordingTranscript {
   retryable?: boolean;
 }
 
+export const transcriptionComparisonProviders = ['openai-file', 'openai-realtime', 'gemini-live'] as const;
+export type TranscriptionComparisonProvider = typeof transcriptionComparisonProviders[number];
+
+export interface TranscriptionComparisonRun {
+  provider: TranscriptionComparisonProvider;
+  model: string;
+  state: 'queued' | 'processing' | 'completed' | 'partial' | 'failed';
+  elapsedMs?: number;
+  errorMessage?: string;
+  retryable?: boolean;
+  results: Record<string, { state: 'text' | 'empty' | 'failed'; text?: string }>;
+}
+
+export interface TranscriptionComparison {
+  id: string;
+  recordingId: string;
+  state: 'queued' | 'processing' | 'completed' | 'failed' | 'stale';
+  createdAt: string;
+  clips?: Omit<RecordingTranscriptTurn, 'text'>[];
+  runs: TranscriptionComparisonRun[];
+  errorMessage?: string;
+  retryable?: boolean;
+}
+
+export interface TranscriptionComparisonList {
+  availableProviders: TranscriptionComparisonProvider[];
+  comparisons: Pick<TranscriptionComparison, 'id' | 'state' | 'createdAt'>[];
+}
+
 export interface InsightEvidence {
   segmentIds: string[];
   quote: string;
