@@ -47,7 +47,7 @@ async function start(): Promise<void> {
   if (denoiseConfig) {
     console.log(`Server denoising is enabled at ${denoiseConfig.baseUrl.origin}.`);
   } else {
-    console.warn('Server denoising is disabled; only device-produced analysis audio can be transcribed.');
+    console.warn('Server denoising is disabled; recordings without a device analysis artifact will wait in the preparation queue.');
   }
   const transcriptionWorker = new OpenAITranscriptionWorker(
     transcriptionJobs,

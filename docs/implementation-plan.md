@@ -1,6 +1,18 @@
 # Implementation plan
 
-## Recording startup coordination — implemented
+## Server-authoritative audio preparation — implemented 2026-12-04
+
+The phone-side DeepFilterNet sidecar is no longer required for analysis. This supersedes the "Recording startup coordination" section below: capture now starts the original recorder immediately and the sidecar is optional, behind `VITE_DEVICE_DENOISE` (default `off`).
+
+The API owns the analysis copy. After `/audio/complete`, the durable transcription job runs `preparing` → `denoising` → `transcribing` → `analyzing`. `preparing` decodes the stored original with FFmpeg, validates duration (≤ 600 s, nonempty), and encodes a 48 kHz mono 96 kbps Opus input for the Modal DeepFilterNet3 app. Only the returned, size- and SHA-256-verified 48 kHz artifact is stored under a separate analysis object key and sent to pyannote; the original is never forwarded. Transient denoise failures retry at 30 s, 2 m, 8 m, and 30 m (max 5 attempts); permanent input failures terminate with a specific manager error.
+
+Artifact precedence: a ready server artifact wins over late device uploads; a complete device artifact that lands first is kept and server denoising is skipped. `/analysis-audio/retry` requeues a terminal preparation failure, and `GET /transcript` self-heals recordings that have no pipeline job. `apps/api/src/scripts/backfill-server-denoise.ts` resets legacy `denoiser_overloaded` / `denoised_audio_unavailable` failures without re-uploading the original.
+
+Verification: API route, worker, repository, Modal client, and FFmpeg preparation tests; Field PWA upload/registration tests; manager state-mapping tests; workspace typecheck and production build. See `SERVER_DENOISING_PLAN.md` for the design and `docs/server-denoising-setup.md` for deployment.
+
+Remaining operational work: deploy the Modal app and set `MODAL_DENOISE_*` plus `SERVER_DENOISE_ENABLED=true`; run the device matrix in `SERVER_DENOISING_PLAN.md` §11.5; backfill legacy failures; then record p50/p95 inference timings and queue-age telemetry.
+
+## Recording startup coordination — implemented (superseded)
 
 The earlier ready-at-tap behavior described in the investigation below has been replaced. The Record gesture resumes the audio context and waits for DeepFilterNet initialization, with a 120-second preparation timeout. No microphone recording starts during preparation. Both recorders start in the same synchronous startup path after processed-stream attachment succeeds; there is no late attachment or silent original-only startup. A preparation failure closes the failed session and allows a fresh retry. Runtime failures after capture begins still retain the original and invalidate incomplete analysis audio. Short completed captures are retained when the performance qualification report is pending. Manager review shows the stored audio-preparation error code and avoids repeating the missing-audio explanation.
 

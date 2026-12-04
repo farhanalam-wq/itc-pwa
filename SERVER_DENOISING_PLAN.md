@@ -1,9 +1,28 @@
 # Server-authoritative denoising implementation plan
 
-Status: proposed
+Status: implemented; operational rollout pending
 Owner: API / audio pipeline
 Scope: `apps/api`, `apps/field-pwa`, `apps/manager`, `packages/domain`, `packages/api-client`, `packages/contracts`, deployment configuration
 Target: make every durably uploaded phone recording eligible for Pyannote + transcription + sales analysis without requiring real-time on-device DeepFilterNet inference
+
+---
+
+## 0. Implementation status
+
+Phases 0–5 and the automated part of Phase 6 are implemented on `main`. The Modal app is written but not yet deployed, so production server denoising stays disabled until the operator completes the rollout steps.
+
+- Contracts, repository methods, and the shared analysis transition graph: `d38fae3`, `a43dfd5`, `c1c0575`.
+- `createApp` options object: `6b4e1ab`.
+- Denoise provider, Modal client, FFmpeg preparation: `93125de`.
+- Worker stages, retry/backoff, artifact precedence: `6abf8b7`.
+- Upload trigger, transcript self-heal, `/analysis-audio/retry`: `e09f2b5`.
+- Deployment configuration: `8703c11`.
+- Modal DeepFilterNet app: `7bc076c`.
+- Field PWA original-first capture and optional sidecar: `9ddecba`.
+- Manager preparation states, playback gating, retry: `8ba5814`.
+- Automated coverage and backfill script: `59cb617`, `8475976`.
+
+Remaining work is operational: deploy the Modal app, set the production environment, run the §11.5 device matrix, backfill legacy failures, and record inference timings plus queue-age telemetry.
 
 ---
 

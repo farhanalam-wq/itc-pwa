@@ -1,6 +1,6 @@
-import { hasUploadedAnalysisAudio, isAnalysisAudioPending } from '@itc/domain';
+import type { RecordingMetadata, SyncState } from '@itc/domain';
 import type { DemoConversation } from '@itc/demo-data';
-import type { AnalysisState, RecordingMetadata, SyncState } from '@itc/domain';
+import { analysisStateLabel, conversationAnalysisStatusLabel } from './analysis-state';
 import { ConversationAnalysisReportPanel, type ConversationAnalysisReportState } from './conversation-analysis';
 import './overview-panel.css';
 
@@ -24,35 +24,6 @@ const syncLabels: Record<SyncState, string> = {
   uploaded: 'Synced',
   error: 'Upload needs attention'
 };
-
-const analysisStateLabels: Record<AnalysisState, string> = {
-  not_started: 'Waiting to prepare audio',
-  preparing: 'Preparing audio',
-  denoising: 'Removing background noise',
-  transcribing: 'Transcribing',
-  analyzing: 'Building sales analysis',
-  ready: 'Transcript ready',
-  error: 'Analysis needs attention'
-};
-
-const conversationAnalysisLabels = {
-  not_started: 'Sales analysis not started',
-  queued: 'Sales analysis queued',
-  processing: 'Sales analysis processing',
-  completed: 'Sales analysis ready',
-  failed: 'Sales analysis failed'
-} as const;
-
-function conversationAnalysisStatusLabel(capture: RecordingMetadata): string {
-  if (hasUploadedAnalysisAudio(capture)) {
-    return capture.conversationAnalysisState
-      ? conversationAnalysisLabels[capture.conversationAnalysisState]
-      : conversationAnalysisLabels.not_started;
-  }
-  if (capture.analysisState === 'error') return 'Sales analysis unavailable';
-  if (isAnalysisAudioPending(capture)) return 'Sales analysis waits for audio';
-  return 'Sales analysis waits for transcript';
-}
 
 function formatCount(value: number): string {
   return new Intl.NumberFormat('en-IN').format(value);
@@ -207,7 +178,7 @@ export function OverviewPanel({
           <div><strong>{capture.outletName || 'Field recording'}</strong><span>{[capture.representativeId, capture.territoryId].filter(Boolean).join(' · ')}</span></div>
           <time dateTime={capture.startedAt}>{formatDateTime(capture.startedAt)}</time>
           <span className={`overview-sync-state sync-${capture.syncState}`}>{syncLabels[capture.syncState]}</span>
-          <span className={`overview-analysis-state analysis-${capture.analysisState}`}>{analysisStateLabels[capture.analysisState]}</span>
+          <span className={`overview-analysis-state analysis-${capture.analysisState}`}>{analysisStateLabel(capture)}</span>
           <span className={`overview-analysis-state conversation-state-${capture.conversationAnalysisState ?? 'not_started'}`}>{conversationAnalysisStatusLabel(capture)}</span>
         </article>)}
       </div> : captureState === 'unavailable'
