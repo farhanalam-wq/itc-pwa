@@ -1,27 +1,28 @@
 # Server denoising setup
 
-Server-authoritative denoising makes the API responsible for the 48 kHz analysis copy that is sent to pyannote and the transcription provider. The phone-side DeepFilterNet sidecar is optional and disabled by default. The original recording remains the durable, playable source and is never sent to pyannote.
+Server-authoritative denoising makes the API responsible for the 48 kHz analysis copy that is sent to Pyannote and the transcription provider. The phone-side DeepFilterNet sidecar is optional and disabled by default. The original recording remains the durable, playable source and is never sent to Pyannote.
 
 ## Privacy and storage boundary
 
 - The original capture stays in object storage under the recording's `objectKey`.
 - The API decodes the original, downmixes it to 48 kHz mono, and encodes a compact Opus input before calling Modal DeepFilterNet.
 - Modal returns a 48 kHz mono Opus artifact. The API verifies its size and SHA-256, stores it under a separate analysis object key, and binds that key and hash to the transcription job.
-- Only the complete, validated analysis artifact is sent to pyannote. The original is never forwarded.
+- Only the complete, validated analysis artifact is sent to Pyannote. The original is never forwarded.
 - Once a server artifact is ready, late device uploads do not replace it. A complete device artifact that lands first is kept and server denoising is skipped.
 
 ## Deploy the Modal app
 
-The app lives in `apps/api/denoise/` and is intentionally separate from the pyannote app.
+The app lives in `apps/api/denoise/` and is intentionally separate from the Pyannote app.
 
 ```bash
 cd apps/api/denoise
+modal run modal_app.py::download_model
 modal deploy modal_app.py
 ```
 
-The first deployment builds the image and downloads the pinned DeepFilterNet3 weights into the `itc-denoise-staging-models` Volume. The app uses an L4/A10 GPU with at most two containers, a 60-second scale-down window, and a 600-second timeout.
+Run `download_model` before the first deploy (and after changing the pinned DeepFilterNet version). It builds the GPU image, downloads the model weights into the `itc-denoise-staging-models` Volume, and commits them; the serving containers mount that volume read-only. The app uses an L4/A10 GPU with at most two containers, a 60-second scale-down window, and a 600-second timeout.
 
-Create a Modal proxy-auth token and use its key and secret as `MODAL_DENOISE_KEY` and `MODAL_DENOISE_SECRET`. The API sends them as `Modal-Key` and `Modal-Secret` headers, matching the existing pyannote integration.
+Create a Modal proxy-auth token and use its key and secret as `MODAL_DENOISE_KEY` and `MODAL_DENOISE_SECRET`. The API sends them as `Modal-Key` and `Modal-Secret` headers, matching the existing Pyannote integration.
 
 ## Configure the API
 
@@ -36,7 +37,7 @@ SERVER_DENOISE_MAX_ATTEMPTS=5
 SERVER_DENOISE_MAX_INPUT_BYTES=27262976
 ```
 
-`MODAL_DENOISE_URL` must be an HTTPS `*.modal.run` origin with no path, query, or credentials. The API logs whether server denoising is enabled at startup. If the variables are absent, the API still accepts originals and device artifacts. A recording that needs a server artifact fails with `server_denoise_not_configured` rather than being silently sent to pyannote; the manager shows an audio-preparation failure, and the backfill below resets those recordings once a provider is configured.
+`MODAL_DENOISE_URL` must be an HTTPS `*.modal.run` origin with no path, query, or credentials. The API logs whether server denoising is enabled at startup. If the variables are absent, the API still accepts originals and device artifacts. A recording that needs a server artifact fails with `server_denoise_not_configured` rather than being silently sent to Pyannote; the manager shows an audio-preparation failure, and the backfill below resets those recordings once a provider is configured.
 
 Retries use a 30 s, 2 min, 8 min, 30 min backoff, up to `SERVER_DENOISE_MAX_ATTEMPTS`. Permanent input failures (undecodable audio, empty audio, over ten minutes, or an oversized output) stop immediately and surface a terminal manager state.
 
