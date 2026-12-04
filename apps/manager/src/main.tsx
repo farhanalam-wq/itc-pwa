@@ -29,6 +29,7 @@ import {
   type ConversationAnalysisReportState
 } from './conversation-analysis';
 import { TranscriptImportForm, type TranscriptImportInput } from './transcript-import-form';
+import { TranscriptComparisonPanel } from './transcript-comparison';
 import '@fontsource-variable/hanken-grotesk';
 import './styles.css';
 
@@ -845,13 +846,13 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
     player.currentTime = Math.min(seek.seconds, Number.isFinite(player.duration) ? player.duration : seek.seconds);
   }
 
-  async function seekCaptureAudio(recordingId: string, startMs: number) {
+  async function seekCaptureAudio(recordingId: string, startMs: number, artifact?: 'original' | 'denoised') {
     pendingCaptureSeek.current = { id: recordingId, seconds: startMs / 1000 };
-    if (activeCaptureAudio?.id === recordingId && capturePlayer.current) {
+    if (activeCaptureAudio?.id === recordingId && (!artifact || activeCaptureAudio.artifact === artifact) && capturePlayer.current) {
       applyCaptureSeek(recordingId, capturePlayer.current);
       return;
     }
-    await loadCaptureAudio(recordingId, 'original', true);
+    await loadCaptureAudio(recordingId, artifact ?? 'original', true);
   }
 
   async function toggleCaptureAudio(recordingId: string, forSeek = false) {
@@ -1043,6 +1044,9 @@ function ManagerDashboard({ admin, onLogout, logoutBusy, logoutError }: { admin:
         </>;
       })()}
     </section>
+    <TranscriptComparisonPanel key={recordingId} api={captureApi} recordingId={recordingId}
+      canStart={hasUploadedAnalysisAudio(recording)} seeking={captureAudioLoading !== null}
+      formatTimestamp={formatTurnTimestamp} onSeek={(startMs) => void seekCaptureAudio(recordingId, startMs, 'denoised')} />
     {isAudioPreparationFailure(recording) && <section className="capture-audio-preparation" role="alert">
       <strong>Audio preparation failed</strong>
       <p>{audioPreparationFailureCopy(recording)}</p>

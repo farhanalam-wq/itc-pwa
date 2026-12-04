@@ -1,0 +1,33 @@
+.transcript-comparison {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding: 12px 0 0;
+}
+
+.transcript-comparison-body { display: grid; gap: 12px; margin-top: 10px; }
+.transcript-comparison-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
+.transcript-comparison-controls label, .transcript-comparison-mobile-provider { gap: 4px; font-size: 12px; font-weight: 650; }
+.transcript-comparison-controls label { display: grid; }
+.transcript-comparison-mobile-provider { display: none; }
+.transcript-comparison select { min-height: 32px; max-width: 100%; padding: 4px 8px; font: inherit; color: #29382e; }
+.transcript-comparison select:focus-visible { outline: 2px solid #176647; outline-offset: 2px; }
+.transcript-comparison-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+.transcript-comparison-table th, .transcript-comparison-table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.transcript-comparison-table thead { background: #f3f6f1; }
+.transcript-comparison-table th:first-child { width: 86px; }
+.transcript-comparison-table th span { display: block; margin-top: 3px; color: #485b4d; font-size: 11px; font-weight: 550; }
+.transcript-comparison-table th .transcript-action { margin-top: 5px; }
+.transcript-comparison-table td span { white-space: pre-wrap; }
+.transcript-comparison-status { text-transform: capitalize; }
+.transcript-comparison-caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+@media (max-width: 720px) {
+  .transcript-comparison-mobile-provider { display: grid; justify-self: start; }
+  .transcript-comparison-table [data-secondary="true"] { display: none; }
+}
