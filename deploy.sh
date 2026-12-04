@@ -32,6 +32,15 @@ for name in MANAGER_ORIGIN MONGODB_URI OPENAI_API_KEY MODAL_DIARIZATION_URL MODA
   fi
 done
 
+if grep -Eq '^SERVER_DENOISE_ENABLED=(true|1|on)$' .env.production; then
+  for name in MODAL_DENOISE_URL MODAL_DENOISE_KEY MODAL_DENOISE_SECRET; do
+    if ! grep -Eq "^${name}=.+" .env.production || grep -Eq "^${name}=__" .env.production; then
+      echo "Set ${name} in .env.production before enabling server denoising." >&2
+      exit 1
+    fi
+  done
+fi
+
 compose=(docker compose --env-file .env.production -f compose.yml)
 "${compose[@]}" config --quiet
 "${compose[@]}" up -d --build --remove-orphans

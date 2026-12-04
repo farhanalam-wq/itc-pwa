@@ -44,8 +44,10 @@ async function start(): Promise<void> {
   const storage = createRecordingStorage(readStorageConfig());
   const denoiseConfig = readDenoiseConfig();
   const denoise = denoiseConfig ? new ModalDenoiseClient(denoiseConfig) : new DisabledDenoiseProvider();
-  if (!denoiseConfig) {
-    console.warn('Server denoising is not configured; only device-produced analysis audio can be transcribed.');
+  if (denoiseConfig) {
+    console.log(`Server denoising is enabled at ${denoiseConfig.baseUrl.origin}.`);
+  } else {
+    console.warn('Server denoising is disabled; only device-produced analysis audio can be transcribed.');
   }
   const transcriptionWorker = new OpenAITranscriptionWorker(
     transcriptionJobs,
