@@ -6,6 +6,7 @@ import type {
   RecordingMetadata,
   SyncState
 } from '@itc/domain';
+import { canTransitionAnalysis } from './analysis-transitions';
 
 export interface VisitRecord {
   id: string;
@@ -129,16 +130,6 @@ function recordingInputMatches(recording: RecordingMetadata, input: CreateRecord
     && recording.byteLength === input.byteLength
     && inputAudioMatches;
 }
-
-const allowedAnalysisTransitions: Record<AnalysisState, readonly AnalysisState[]> = {
-  not_started: ['preparing', 'transcribing'],
-  preparing: ['denoising', 'transcribing', 'error'],
-  denoising: ['transcribing', 'error'],
-  transcribing: ['analyzing', 'ready', 'error'],
-  analyzing: ['ready', 'error'],
-  ready: ['preparing', 'transcribing'],
-  error: ['preparing', 'transcribing', 'analyzing']
-};
 
 /**
  * Volatile in-memory adapter for local demo flows only. Replace this with a
@@ -361,7 +352,7 @@ export class DemoRecordingRepository implements RecordingRepository {
     const recording = this.recordings.get(id);
     if (!recording) return false;
     if (recording.analysisState === next) return true;
-    if (!allowedAnalysisTransitions[recording.analysisState].includes(next)) return false;
+    if (!canTransitionAnalysis(recording.analysisState, next)) return false;
     recording.analysisState = next;
     return true;
   }

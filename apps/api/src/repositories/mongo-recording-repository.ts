@@ -1,5 +1,6 @@
 import type { Db, Document } from 'mongodb';
 import type { AnalysisState, DenoisingState, RecordingMetadata } from '@itc/domain';
+import { ANALYSIS_PREDECESSORS } from './analysis-transitions';
 import type {
   CreateRecordingInput,
   CreateRecordingResult,
@@ -404,17 +405,10 @@ export class MongoRecordingRepository implements RecordingRepository {
   }
 
   async transitionAnalysisState(id: string, next: AnalysisState): Promise<boolean> {
-    const allowedFrom: Record<AnalysisState, AnalysisState[]> = {
-      not_started: ['preparing', 'transcribing'],
-      preparing: ['denoising', 'transcribing', 'error'],
-      denoising: ['transcribing', 'error'],
-      transcribing: ['analyzing', 'ready', 'error'],
-      analyzing: ['ready', 'error'],
-      ready: ['preparing', 'transcribing'],
-      error: ['preparing', 'transcribing', 'analyzing']
-    };
+    // Compare against predecessors of the target so concurrent transitions
+    // cannot skip a stage. Repeating the current state is idempotent.
     const result = await this.recordings.updateOne(
-      { id, $or: [{ analysisState: { $in: allowedFrom[next] } }, { analysisState: next }] },
+      { id, $or: [{ analysisState: { $in: [...ANALYSIS_PREDECESSORS[next]] } }, { analysisState: next }] },
       { $set: { analysisState: next } }
     );
     return result.matchedCount === 1;
