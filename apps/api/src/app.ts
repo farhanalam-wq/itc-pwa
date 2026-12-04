@@ -269,7 +269,10 @@ const createRecordingBody = t.Object({
     durationSeconds: t.Optional(t.Number({ minimum: 0, maximum: 60 * 60 * 8 })),
     model: t.Optional(t.String({ maxLength: 128 })),
     modelVersion: t.Optional(t.String({ maxLength: 128 })),
-    errorCode: t.Optional(t.String({ maxLength: 128 }))
+    errorCode: t.Optional(t.String({ maxLength: 128 })),
+    errorMessage: t.Optional(t.String({ maxLength: 512 })),
+    attempts: t.Optional(t.Integer({ minimum: 0 })),
+    updatedAt: t.Optional(t.String({ format: 'date-time' }))
   }))
 });
 
@@ -538,10 +541,6 @@ export function createApp(options: CreateAppOptions = {}) {
   const conversationAnalysisFor = async (recordingId: string, recording: RecordingMetadata): Promise<RecordingConversationAnalysis> => {
     const existing = await conversationAnalyses?.get(recordingId);
     if (existing) return existing;
-    if (recording.syncState === 'uploaded' && !recording.denoisedAnalysisAudio?.objectKey) {
-      const unavailable = emptyConversationAnalysis(recordingId, OPENAI_CONVERSATION_ANALYSIS_MODEL, CONVERSATION_ANALYSIS_VERSION);
-      return { ...unavailable, errorCode: 'denoised_audio_unavailable', errorMessage: 'Analysis is unavailable because no complete denoised audio copy was uploaded. The original recording is available to listen to. Reprocessing cannot restore the missing copy.' };
-    }
     return emptyConversationAnalysis(recordingId, OPENAI_CONVERSATION_ANALYSIS_MODEL, CONVERSATION_ANALYSIS_VERSION);
   };
 
@@ -865,6 +864,7 @@ export function createApp(options: CreateAppOptions = {}) {
       if (!recording) return status(404, { code: 'recording_not_found', message: 'Recording metadata was not found.' });
       try {
         if (recording.syncState === 'uploaded') {
+          await scheduleTranscription(recording.id);
           return recording;
         }
         const bytes = await localStorage.assemble({
@@ -885,11 +885,15 @@ export function createApp(options: CreateAppOptions = {}) {
           return status(409, { code: 'recording_metadata_mismatch', message: 'Stored audio did not match the registered recording.' });
         }
         await localStorage.removeStaged(recording.id, recording.startedAt, recording.mimeType).catch(() => undefined);
+        await scheduleTranscription(completed.id);
         return completed;
       } catch (error) {
         if (error instanceof UploadStagingError) {
           const completed = await repository.getRecording(recording.id);
-          if (completed) return completed;
+          if (completed) {
+            await scheduleTranscription(completed.id);
+            return completed;
+          }
           return status(409, { code: error.code, message: error.message });
         }
         const name = error instanceof Error ? error.name : 'UnknownError';
@@ -943,6 +947,12 @@ export function createApp(options: CreateAppOptions = {}) {
     }, async ({ params, status }) => {
       const recording = await repository.getRecording(params.recordingId);
       if (!recording) return status(404, { code: 'recording_not_found', message: 'The original recording is not durably stored.' });
+      // Once the server artifact is complete it is authoritative; ignore late device uploads.
+      if (recording.denoisedAnalysisAudio?.source === 'server'
+        && recording.denoisedAnalysisAudio.state === 'ready'
+        && recording.denoisedAnalysisAudio.syncState === 'uploaded') {
+        return recording;
+      }
       const audio = recording.denoisedAnalysisAudio;
       if (audio?.state !== 'ready' || audio.sampleRateHz !== 48_000 || !audio.mimeType || !audio.byteLength) {
         return status(409, { code: 'denoised_audio_unavailable', message: 'This recording has no denoised analysis audio eligible for diarization.' });
@@ -973,6 +983,38 @@ export function createApp(options: CreateAppOptions = {}) {
         console.error('Denoised analysis audio finalization failed:', error instanceof Error ? error.name : 'UnknownError');
         return status(500, { code: 'analysis_audio_finalize_failed', message: 'The API could not persist denoised analysis audio. The original recording remains stored for retry.' });
       }
+    })
+    .post('/v1/recordings/:recordingId/analysis-audio/retry', {
+      params: recordingParams,
+      response: { 200: recordingSchema, 401: errorSchema, 403: errorSchema, 404: errorSchema, 409: errorSchema, 503: errorSchema }
+    }, async ({ params, request, status }) => {
+      if (!adminAuth) return status(503, unavailableAuth);
+      if (!await hasAdminSession(request)) return status(401, unauthorizedAdmin);
+      if (!isAllowedManagerOrigin(request, managerOrigin)) {
+        return status(403, { code: 'admin_origin_rejected', message: 'The administrator request origin is not allowed.' });
+      }
+      if (!transcriptionJobs || !transcriptionWorker) {
+        return status(503, { code: 'transcription_unavailable', message: 'Audio preparation is not configured on the API server.' });
+      }
+      const recording = await repository.getRecording(params.recordingId);
+      if (!recording) return status(404, { code: 'recording_not_found', message: 'The requested recording does not exist.' });
+      if (recording.syncState !== 'uploaded' || !recording.objectKey) {
+        return status(409, { code: 'recording_not_stored', message: 'Audio preparation can be retried after the original is durably stored.' });
+      }
+      const existing = await transcriptionJobs.get(recording.id);
+      if (existing?.state === 'processing') {
+        return status(409, { code: 'transcription_busy', message: 'Audio preparation is already running for this recording.' });
+      }
+      await repository.beginServerDenoise(recording.id);
+      await repository.transitionAnalysisState(recording.id, 'preparing');
+      const job = existing
+        ? await transcriptionJobs.requeueForPreparation(recording.id)
+        : await transcriptionWorker.enqueue(recording.id);
+      if (!job) return status(409, { code: 'transcription_not_retryable', message: 'Audio preparation is not in a retryable state.' });
+      void runTranscriptionAndAnalysis(recording.id).catch((error: unknown) => {
+        console.error(`Audio preparation retry failed for recording ${recording.id}:`, error);
+      });
+      return await repository.getRecording(recording.id) ?? recording;
     })
     .delete('/v1/recordings/:recordingId', {
       params: recordingParams,
@@ -1119,11 +1161,7 @@ export function createApp(options: CreateAppOptions = {}) {
       const recording = await repository.getRecording(params.recordingId);
       if (!recording) return status(404, { code: 'recording_not_found', message: 'The requested recording does not exist.' });
       if (recording.syncState !== 'uploaded') return status(409, { code: 'recording_not_stored', message: 'Transcription is available after the audio is durably stored.' });
-      if (denoisedArtifactFor(recording)) try {
-        await scheduleTranscription(recording.id);
-      } catch {
-        // The original remains stored; clean-only queueing is retried after configuration is fixed.
-      }
+      await scheduleTranscription(recording.id);
       return transcriptFor(recording.id, recording);
     })
     .post('/v1/recordings/:recordingId/transcript/retry', {
@@ -1146,13 +1184,9 @@ export function createApp(options: CreateAppOptions = {}) {
       const recording = await repository.getRecording(params.recordingId);
       if (!recording) return status(404, { code: 'recording_not_found', message: 'The requested recording does not exist.' });
       if (recording.syncState !== 'uploaded') return status(409, { code: 'recording_not_stored', message: 'Transcription can be retried after the audio is durably stored.' });
-      const artifact = denoisedArtifactFor(recording);
-      if (!artifact) return status(409, { code: 'denoised_audio_unavailable', message: 'A denoised analysis audio artifact is required. Original audio is never sent to Pyannote.' });
       let job = await transcriptionJobs.get(recording.id);
       if (!job) job = await transcriptionWorker.enqueue(recording.id);
-      else if (job.analysisAudioObjectKey !== artifact.objectKey || job.analysisAudioSha256 !== artifact.sha256) {
-        return status(409, { code: 'transcription_artifact_changed', message: 'This transcription is bound to a different denoised audio artifact. Reprocess it to use the current artifact.' });
-      } else if (job.state === 'failed') job = await transcriptionJobs.retry(recording.id);
+      else if (job.state === 'failed') job = await transcriptionJobs.retry(recording.id);
       if (!job) return status(409, { code: 'transcription_not_retryable', message: 'This transcription is not in a retryable state.' });
       if (job.state !== 'queued') return status(409, { code: 'transcription_not_retryable', message: 'This transcription is not waiting for a retry.' });
       void runTranscriptionAndAnalysis(recording.id).catch((error: unknown) => {
@@ -1174,10 +1208,8 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       const recording = await repository.getRecording(params.recordingId);
       if (!recording) return status(404, { code: 'recording_not_found', message: 'The requested recording does not exist.' });
-      const artifact = denoisedArtifactFor(recording);
-      if (!artifact) return status(409, { code: 'denoised_audio_unavailable', message: 'A denoised analysis audio artifact is required. Original audio is never sent to Pyannote.' });
-      const job = await transcriptionJobs.reprocess(recording.id, artifact);
-      if (!job) return status(409, { code: 'transcription_not_reprocessable', message: 'Only a completed legacy transcript or failed job with a changed denoised artifact can be reprocessed.' });
+      const job = await transcriptionJobs.reprocess(recording.id, denoisedArtifactFor(recording));
+      if (!job) return status(409, { code: 'transcription_not_reprocessable', message: 'Only a completed legacy transcript or a failed job can be reprocessed.' });
       void runTranscriptionAndAnalysis(recording.id).catch((error: unknown) => {
         console.error(`Could not reprocess recording ${recording.id}:`, error);
       });

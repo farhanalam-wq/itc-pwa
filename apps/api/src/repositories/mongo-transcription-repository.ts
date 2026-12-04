@@ -44,6 +44,7 @@ export interface TranscriptionJob {
 export interface TranscriptionJobRepository {
   enqueue(recordingId: string, model?: string, mode?: 'diarized', artifact?: { objectKey: string; sha256: string }): Promise<TranscriptionJob>;
   reprocess(recordingId: string, artifact?: { objectKey: string; sha256: string }): Promise<TranscriptionJob | undefined>;
+  requeueForPreparation(recordingId: string): Promise<TranscriptionJob | undefined>;
   checkpoint(recordingId: string, attempt: number, update: Partial<Pick<TranscriptionJob,
     | 'stage'
     | 'diarization'
@@ -161,20 +162,35 @@ export class MongoTranscriptionRepository {
     return job;
   }
 
-  async reprocess(recordingId: string, artifact?: { objectKey: string; sha256: string }): Promise<TranscriptionJob | undefined> {
+  async reprocess(recordingId: string, _artifact?: { objectKey: string; sha256: string }): Promise<TranscriptionJob | undefined> {
     const updated = await this.jobs.findOneAndUpdate(
       { recordingId, state: { $in: ['completed', 'failed'] } },
       {
-        $set: {
-          state: 'queued', mode: 'diarized', stage: 'preparing', updatedAt: new Date(),
-          ...(artifact ? { analysisAudioObjectKey: artifact.objectKey, analysisAudioSha256: artifact.sha256 } : {})
-        },
+        $set: { state: 'queued', mode: 'diarized', stage: 'preparing', attempts: 0, updatedAt: new Date() },
         $unset: {
           diarization: '', errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '',
           completedAt: '', transcriptText: '', turns: '', diarizer: '', languageCodes: '',
           nextAttemptAt: '', lastErrorStage: '', denoiseJobId: '', denoiseModel: '', denoiseModelVersion: '',
           denoiseStartedAt: '', denoiseCompletedAt: '',
-          ...(artifact ? {} : { analysisAudioObjectKey: '', analysisAudioSha256: '', analysisAudioSource: '' })
+          analysisAudioObjectKey: '', analysisAudioSha256: '', analysisAudioSource: ''
+        }
+      },
+      { returnDocument: 'after' }
+    );
+    return updated ? jobValue(updated) : undefined;
+  }
+
+  /** Resets any failed/queued job so the worker re-prepares the analysis audio. */
+  async requeueForPreparation(recordingId: string): Promise<TranscriptionJob | undefined> {
+    const updated = await this.jobs.findOneAndUpdate(
+      { recordingId, state: { $ne: 'processing' } },
+      {
+        $set: { state: 'queued', mode: 'diarized', stage: 'preparing', attempts: 0, updatedAt: new Date() },
+        $unset: {
+          diarization: '', errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '',
+          completedAt: '', nextAttemptAt: '', lastErrorStage: '', denoiseJobId: '', denoiseModel: '',
+          denoiseModelVersion: '', denoiseStartedAt: '', denoiseCompletedAt: '',
+          analysisAudioObjectKey: '', analysisAudioSha256: '', analysisAudioSource: ''
         }
       },
       { returnDocument: 'after' }
@@ -212,7 +228,7 @@ export class MongoTranscriptionRepository {
     await this.jobs.updateOne(
       { recordingId, state: 'failed', retryable: true },
       {
-        $set: { state: 'queued', stage: 'preparing', updatedAt: new Date() },
+        $set: { state: 'queued', stage: 'preparing', attempts: 0, updatedAt: new Date() },
         $unset: {
           errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '',
           nextAttemptAt: '', lastErrorStage: '', denoiseJobId: '', denoiseModel: '',

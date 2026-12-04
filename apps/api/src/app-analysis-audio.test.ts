@@ -12,7 +12,7 @@ import type { OpenAITranscriptionWorker } from './services/openai-transcription-
 import type { TranscriptionJobRepository } from './repositories/mongo-transcription-repository';
 import type { AdminAuthService } from './auth/admin-auth';
 
-test('raw upload never queues Pyannote; denoised analysis artifact completion does', async () => {
+test('raw upload queues audio preparation; device artifact completion keeps the fast path', async () => {
   const root = await mkdtemp(join(tmpdir(), 'itc-analysis-route-'));
   try {
     const repository = new DemoRecordingRepository();
@@ -74,11 +74,11 @@ test('raw upload never queues Pyannote; denoised analysis artifact completion do
     });
     expect((await putChunk('/v1/recordings/recording-1/audio/0/1', rawBytes)).status).toBe(200);
     expect((await app.handle('/v1/recordings/recording-1/audio/complete', { method: 'POST' })).status).toBe(200);
-    expect(queueCalls).toEqual([]);
+    expect(queueCalls).toEqual(['recording-1']);
 
     expect((await putChunk('/v1/recordings/recording-1/analysis-audio/0/1', analysisBytes)).status).toBe(200);
     expect((await app.handle('/v1/recordings/recording-1/analysis-audio/complete', { method: 'POST' })).status).toBe(200);
-    expect(queueCalls).toEqual(['recording-1']);
+    expect(queueCalls).toEqual(['recording-1', 'recording-1']);
     const saved = await repository.getRecording('recording-1') as RecordingMetadata;
     expect(saved.objectKey).toContain('recording-1.webm');
     expect(saved.denoisedAnalysisAudio?.objectKey).toContain('recording-1.analysis.webm');
@@ -110,7 +110,9 @@ test('raw upload never queues Pyannote; denoised analysis artifact completion do
     expect((await app.handle('/v1/recordings/short-recording/audio/complete', { method: 'POST' })).status).toBe(200);
     const blockedAnalysis = await app.handle('/v1/recordings/short-recording/conversation-analysis', { headers });
     expect(blockedAnalysis.status).toBe(200);
-    expect(await blockedAnalysis.json()).toMatchObject({ state: 'not_started', errorCode: 'denoised_audio_unavailable' });
+    const blockedBody = await blockedAnalysis.json();
+    expect(blockedBody).toMatchObject({ state: 'not_started' });
+    expect(blockedBody.errorCode).toBeUndefined();
 
     const denoisedPlayback = await app.handle('/v1/recordings/recording-1/audio?artifact=denoised', { headers });
     expect(denoisedPlayback.status).toBe(200);

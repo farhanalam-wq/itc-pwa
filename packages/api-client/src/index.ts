@@ -150,6 +150,7 @@ export interface ApiClient {
   reprocessRecordingTranscription(recordingId: string): Promise<RecordingTranscript>;
   getRecordingTranscript(recordingId: string): Promise<RecordingTranscript>;
   retryRecordingTranscription(recordingId: string): Promise<RecordingTranscript>;
+  retryRecordingAnalysisAudio(recordingId: string): Promise<RecordingMetadata>;
   getRecordingSyncStatus(recordingId: string): Promise<RecordingSyncStatus>;
   listRecordings(query?: ListRecordingsQuery): Promise<RecordingPage>;
   getRecordingDownloadUrl(recordingId: string, artifact?: 'original' | 'denoised'): Promise<SignedRecordingUrl>;
@@ -288,6 +289,10 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     ),
     retryRecordingTranscription: (recordingId) => request<RecordingTranscript>(
       '/v1/recordings/' + encodeURIComponent(recordingId) + '/transcript/retry',
+      { method: 'POST' }
+    ),
+    retryRecordingAnalysisAudio: (recordingId) => request<RecordingMetadata>(
+      '/v1/recordings/' + encodeURIComponent(recordingId) + '/analysis-audio/retry',
       { method: 'POST' }
     ),
     getRecordingSyncStatus: (recordingId) => request<RecordingSyncStatus>(
