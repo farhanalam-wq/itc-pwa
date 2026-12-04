@@ -46,16 +46,23 @@ function visitRequest(recording: LocalRecording) {
 }
 
 function recordingRequest(recording: LocalRecording) {
-  const denoisedState = recording.denoisedAudioState ?? 'failed';
-  const denoisedReady = denoisedState === 'ready'
-    && Boolean(recording.denoisedAudioMimeType)
-    && Number(recording.denoisedAudioByteLength) > 0;
-  return {
+  const base = {
     id: recording.id,
     startedAt: recording.startedAt,
     durationSeconds: recording.durationSeconds,
     mimeType: recording.mimeType,
-    byteLength: recording.byteLength,
+    byteLength: recording.byteLength
+  };
+  const denoisedState = recording.denoisedAudioState;
+  // With device denoising off, no sidecar exists yet. Omit the artifact so the
+  // server prepares it rather than reporting a device-side failure.
+  if (!denoisedState || denoisedState === 'not_started') return base;
+
+  const denoisedReady = denoisedState === 'ready'
+    && Boolean(recording.denoisedAudioMimeType)
+    && Number(recording.denoisedAudioByteLength) > 0;
+  return {
+    ...base,
     denoisedAnalysisAudio: {
       state: denoisedReady ? 'ready' as const : denoisedState === 'unsupported' || denoisedState === 'incomplete' ? denoisedState : 'failed' as const,
       ...(denoisedReady ? {

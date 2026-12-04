@@ -78,6 +78,9 @@ function logDenoiserTelemetry(event: DeepFilterTelemetryEvent): void {
 }
 
 const apiClient = createApiClient({ baseUrl: import.meta.env.VITE_API_BASE_URL || '/api' });
+const deviceDenoiseEnabled = ['on', 'true', '1'].includes(
+  (import.meta.env.VITE_DEVICE_DENOISE ?? 'off').trim().toLowerCase()
+);
 const FIELD_CAPTURE_STOP_SECONDS = MAX_TRANSCRIBABLE_RECORDING_SECONDS - 10;
 const FIELD_CAPTURE_WARNING_SECONDS = FIELD_CAPTURE_STOP_SECONDS - 20;
 const initialMeter = Array.from({ length: 21 }, (_, index) => 0.18 + (index % 4) * 0.025);
@@ -287,7 +290,7 @@ function FieldApp() {
         capture.failure = { ...failure, state: 'incomplete' };
         setNotice({
           kind: 'info',
-          text: 'The original recording is safe, but its denoised analysis copy stopped early and will not be analyzed.'
+          text: 'The original recording is safe. The server will prepare the analysis copy.'
         });
         if (capture.recorder.state !== 'inactive') capture.recorder.stop();
       }
@@ -295,6 +298,7 @@ function FieldApp() {
   }
 
   useEffect(() => {
+    if (!deviceDenoiseEnabled) return;
     if (screen !== 'capture') {
       if (recorderState === 'ready') {
         const session = denoiserSessionRef.current;
@@ -509,7 +513,7 @@ function FieldApp() {
       denoisedStateWriteRef.current = recordingStore.markDenoisedAudioUnavailable(recordingId, reason, state, errorCode).catch(() => undefined);
       setNotice({
         kind: 'info',
-        text: 'The original recording is safe, but a complete denoised analysis copy is unavailable. Pyannote will not receive the original audio for this recording.'
+        text: 'The original recording is safe. The server will prepare the analysis copy.'
       });
     };
 
@@ -586,7 +590,7 @@ function FieldApp() {
           errorCode: 'denoised_audio_storage_failed',
           state: 'failed'
         };
-        setNotice({ kind: 'info', text: 'The original recording is safe, but its denoised copy could not be saved. Pyannote will not receive the original audio for this recording.' });
+        setNotice({ kind: 'info', text: 'The original recording is safe. The server will prepare the analysis copy.' });
         if (recorder.state !== 'inactive') recorder.stop();
       });
     };
@@ -599,7 +603,7 @@ function FieldApp() {
         errorCode: 'denoised_output_track_ended',
         state: 'incomplete'
       };
-      setNotice({ kind: 'info', text: 'The original recording is continuing safely, but its denoised copy ended early and will not be analyzed.' });
+      setNotice({ kind: 'info', text: 'The original recording is continuing safely. The server will prepare the analysis copy.' });
       if (recorder.state !== 'inactive') recorder.stop();
     }, { once: true });
     recorder.addEventListener('error', () => {
@@ -677,6 +681,22 @@ function FieldApp() {
     }
   }
 
+  async function attachDenoisedCaptureWhenReady(
+    recordingId: string,
+    stream: MediaStream,
+    mimeType: string,
+    session: DeepFilterSession
+  ): Promise<void> {
+    const timedOut = new Promise<null>((resolve) => {
+      window.setTimeout(() => resolve(null), 1_500);
+    });
+    const ready = await Promise.race([session.ready, timedOut]);
+    if (!ready || ready.state !== 'ready' || session.state !== 'ready') return;
+    if (stopRequestedRef.current || recorderRef.current?.state !== 'recording') return;
+    if (denoisedCaptureRef.current || writerRef.current?.recording.id !== recordingId) return;
+    startDenoisedCapture(recordingId, stream, mimeType, session);
+  }
+
   async function handleStart() {
     setNotice(null);
     if (!support.supported) {
@@ -691,16 +711,22 @@ function FieldApp() {
     if (startInProgressRef.current || recorderState !== 'ready') return;
     startInProgressRef.current = true;
     setRecorderState('starting');
-    setNotice({ kind: 'info', text: 'Preparing audio cleanup. Recording will start when it is ready.' });
-    let session = denoiserSessionRef.current;
-    if (!session || ['failed', 'overloaded', 'disposed'].includes(session.state)) {
-      void session?.dispose();
-      session = createCaptureDenoiser();
-      denoiserSessionRef.current = session;
+    setNotice({ kind: 'info', text: deviceDenoiseEnabled
+      ? 'Starting recording. Audio cleanup will join in the background if it is ready.'
+      : 'Starting recording.' });
+    let session: DeepFilterSession | null = null;
+    if (deviceDenoiseEnabled) {
+      session = denoiserSessionRef.current;
+      if (!session || ['failed', 'overloaded', 'disposed'].includes(session.state)) {
+        void session?.dispose();
+        session = createCaptureDenoiser();
+        denoiserSessionRef.current = session;
+      }
+      // Keep the user activation for the audio context, but never wait for
+      // the model before starting the original recorder.
+      void prepareDenoiserForRecording(session).catch(() => undefined);
     }
     try {
-      await prepareDenoiserForRecording(session);
-      if (session !== denoiserSessionRef.current) throw new Error('Audio preparation was cancelled. Tap Start recording to retry.');
       const audioConstraints = {
         ...(microphoneId ? { deviceId: { exact: microphoneId } } : {}),
         echoCancellation: true,
@@ -773,16 +799,14 @@ function FieldApp() {
           try { recorder.stop(); } catch { /* The recorder may already have stopped with the track. */ }
         }, { once: true });
       }
-      // Attach the processed stream before either recorder starts capturing.
-      startDenoisedCapture(writer.recording.id, stream, mimeType, session);
-      const capture = denoisedCaptureRef.current;
-      if (!capture || capture.failure || capture.recorder.state !== 'recording') {
-        throw new Error(`Audio cleanup could not start (${capture?.failure?.errorCode ?? session.reason ?? 'denoised_capture_start_failed'}). Tap Start recording to retry.`);
-      }
+      // The original recorder starts immediately. When device denoising is
+      // enabled, the sidecar joins only if its model is ready within a short
+      // window; otherwise the server prepares the analysis artifact later.
       recorder.start(1000);
       setRecorderState('recording');
       setNotice(null);
       void startMeter(stream);
+      if (session) void attachDenoisedCaptureWhenReady(writer.recording.id, stream, mimeType, session);
       if (!isPersistent) void recordingStore.requestDurability().then((value) => setIsPersistent(value)).catch(() => undefined);
       await refreshLocalState();
     } catch (error) {
@@ -793,8 +817,10 @@ function FieldApp() {
         await failedCapture.done;
         await failedCapture.writerReady;
       }
-      await session.dispose();
-      if (denoiserSessionRef.current === session) denoiserSessionRef.current = null;
+      if (session) {
+        await session.dispose();
+        if (denoiserSessionRef.current === session) denoiserSessionRef.current = null;
+      }
       denoisedCaptureRef.current = null;
       recorderRef.current = null;
       await denoisedStateWriteRef.current?.catch(() => undefined);
