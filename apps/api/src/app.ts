@@ -510,7 +510,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const job = await transcriptionJobs?.get(recordingId);
     if (job) {
       const {
-        diarization: _checkpoint, mode: _mode,
+        diarization: _checkpoint, clipManifest: _clipManifest, mode: _mode,
         analysisAudioObjectKey: _analysisAudioObjectKey, analysisAudioSha256: _analysisAudioSha256,
         ...transcript
       } = job;

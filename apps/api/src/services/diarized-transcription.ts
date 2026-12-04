@@ -4,14 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { RecordingTranscriptTurn } from '@itc/domain';
-import type { TranscriptionJob } from '../repositories/mongo-transcription-repository';
-import { BYTES_PER_MS, MAX_RECORDING_MS, MIN_TRANSCRIBABLE_CLIP_MS, SAMPLE_RATE, makeClips, readTimeline, wavFromPcm } from './diarization-audio';
+import type { TranscriptionClipManifest, TranscriptionJob } from '../repositories/mongo-transcription-repository';
+import {
+  BYTES_PER_MS, MAX_RECORDING_MS, MAX_TRANSCRIPTION_CLIPS, MIN_TRANSCRIBABLE_CLIP_MS,
+  SAMPLE_RATE, TRANSCRIPTION_CLIP_VERSION, makeClips, readTimeline, wavFromPcm
+} from './diarization-audio';
 import { ModalDiarizationClient, ModalJobFailedError } from './modal-diarization';
 import { AudioTranscriptionError, OPENAI_TRANSCRIPTION_MODEL, type AudioTranscriptionProvider } from './openai-transcription';
 
 type Diarization = NonNullable<TranscriptionJob['diarization']>;
 type Checkpoint = (stage: 'diarizing' | 'transcribing', value: Diarization) => Promise<void>;
-const MAX_CLIPS = 500;
 
 const demuxers: Record<string, string> = {
   'audio/webm': 'matroska',
@@ -71,16 +73,15 @@ async function decodeRecording(bytes: Uint8Array, mimeType: string, signal: Abor
 export class DiarizedTranscriptionPipeline {
   constructor(private readonly modal: Pick<ModalDiarizationClient, 'run'>) {}
 
-  async transcribe(input: {
-    job: TranscriptionJob;
+  async prepareClips(input: {
+    diarization?: Diarization;
     bytes: Uint8Array;
     mimeType: string;
     expectedDurationSeconds?: number;
-    provider: AudioTranscriptionProvider;
     checkpoint: Checkpoint;
     signal: AbortSignal;
   }) {
-    const { job, bytes, mimeType, provider, checkpoint, signal } = input;
+    const { bytes, mimeType, checkpoint, signal } = input;
     const pcm = await decodeRecording(bytes, mimeType, signal);
     if (input.expectedDurationSeconds !== undefined) {
       const decodedDurationSeconds = pcm.length / (SAMPLE_RATE * 2);
@@ -95,7 +96,7 @@ export class DiarizedTranscriptionPipeline {
       }
     }
     const audioSha256 = createHash('sha256').update(pcm).digest('hex');
-    let progress = job.diarization ?? { audioSha256 };
+    let progress = input.diarization ?? { audioSha256 };
     if (progress.audioSha256 && progress.audioSha256 !== audioSha256) {
       throw new AudioTranscriptionError('transcription_failed', 'Decoded audio differs from the original transcription attempt.');
     }
@@ -131,11 +132,31 @@ export class DiarizedTranscriptionPipeline {
     // of provider requests because sub-100 ms WAV clips are routinely rejected,
     // and apply the same rule when resuming a job with saved diarization data.
     clips = clips.filter((clip) => clip.endMs - clip.startMs >= MIN_TRANSCRIBABLE_CLIP_MS);
-    if (clips.length > MAX_CLIPS) {
+    if (clips.length > MAX_TRANSCRIPTION_CLIPS) {
       throw new AudioTranscriptionError('transcription_failed', 'The diarizer returned too many speech clips.');
     }
     progress = { ...progress, audioSha256, ...(diarizer ? { diarizer } : {}), clips };
     await checkpoint('transcribing', progress);
+    const clipManifest: TranscriptionClipManifest = {
+      version: TRANSCRIPTION_CLIP_VERSION,
+      audioSha256,
+      diarizer,
+      clips: clips.map(({ id, speaker, startMs, endMs, overlapsSpeech }) => ({ id, speaker, startMs, endMs, overlapsSpeech }))
+    };
+    return { pcm, clips, progress, clipManifest };
+  }
+
+  async transcribe(input: {
+    job: TranscriptionJob;
+    bytes: Uint8Array;
+    mimeType: string;
+    expectedDurationSeconds?: number;
+    provider: AudioTranscriptionProvider;
+    checkpoint: Checkpoint;
+    signal: AbortSignal;
+  }) {
+    const { job, provider, checkpoint, signal } = input;
+    const { pcm, clips, progress, clipManifest } = await this.prepareClips({ ...input, diarization: job.diarization });
 
     for (const clip of clips) {
       if (clip.text !== undefined) continue;
@@ -159,6 +180,7 @@ export class DiarizedTranscriptionPipeline {
     })).filter((clip) => clip.text.trim());
     return {
       turns,
+      clipManifest,
       diarizer: progress.diarizer,
       text: turns.map(({ speaker, text }) => `${speaker}: ${text}`).join('\n'),
       languageCodes: [...new Set(clips.flatMap((clip) => clip.languageCodes ?? []))],

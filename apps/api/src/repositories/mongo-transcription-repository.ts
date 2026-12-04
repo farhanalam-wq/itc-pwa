@@ -3,6 +3,13 @@ import type { Collection, Db, Document, WithId } from 'mongodb';
 
 export type TranscriptionJobState = 'queued' | 'processing' | 'completed' | 'failed';
 
+export interface TranscriptionClipManifest {
+  version: string;
+  audioSha256: string;
+  diarizer?: { model: string; revision?: string };
+  clips: Omit<RecordingTranscriptTurn, 'text'>[];
+}
+
 export interface TranscriptionJob {
   recordingId: string;
   state: TranscriptionJobState;
@@ -16,6 +23,7 @@ export interface TranscriptionJob {
   transcriptText?: string;
   turns?: RecordingTranscriptTurn[];
   diarizer?: { model: string; revision?: string };
+  clipManifest?: TranscriptionClipManifest;
   mode?: 'diarized';
   stage?: 'preparing' | 'denoising' | 'diarizing' | 'transcribing';
   analysisAudioSource?: 'device' | 'server';
@@ -78,6 +86,7 @@ export interface TranscriptionJobRepository {
     transcriptText: string;
     turns?: RecordingTranscriptTurn[];
     diarizer?: { model: string; revision?: string };
+    clipManifest?: TranscriptionClipManifest;
     languageCodes: string[];
     model: string;
     now?: Date;
@@ -170,7 +179,7 @@ export class MongoTranscriptionRepository {
         $set: { state: 'queued', mode: 'diarized', stage: 'preparing', attempts: 0, updatedAt: new Date() },
         $unset: {
           diarization: '', errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '',
-          completedAt: '', transcriptText: '', turns: '', diarizer: '', languageCodes: '',
+          completedAt: '', transcriptText: '', turns: '', diarizer: '', clipManifest: '', languageCodes: '',
           nextAttemptAt: '', lastErrorStage: '', denoiseJobId: '', denoiseModel: '', denoiseModelVersion: '',
           denoiseStartedAt: '', denoiseCompletedAt: '',
           analysisAudioObjectKey: '', analysisAudioSha256: '', analysisAudioSource: ''
@@ -189,7 +198,7 @@ export class MongoTranscriptionRepository {
         $set: { state: 'queued', mode: 'diarized', stage: 'preparing', attempts: 0, updatedAt: new Date() },
         $unset: {
           diarization: '', errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '',
-          completedAt: '', nextAttemptAt: '', lastErrorStage: '', denoiseJobId: '', denoiseModel: '',
+          completedAt: '', clipManifest: '', nextAttemptAt: '', lastErrorStage: '', denoiseJobId: '', denoiseModel: '',
           denoiseModelVersion: '', denoiseStartedAt: '', denoiseCompletedAt: '',
           analysisAudioObjectKey: '', analysisAudioSha256: '', analysisAudioSource: ''
         }
@@ -318,6 +327,7 @@ export class MongoTranscriptionRepository {
     transcriptText: string;
     turns?: RecordingTranscriptTurn[];
     diarizer?: { model: string; revision?: string };
+    clipManifest?: TranscriptionClipManifest;
     languageCodes: string[];
     model: string;
     now?: Date;
@@ -333,6 +343,7 @@ export class MongoTranscriptionRepository {
           transcriptText: input.transcriptText,
           ...(input.turns ? { turns: input.turns } : {}),
           ...(input.diarizer ? { diarizer: input.diarizer } : {}),
+          ...(input.clipManifest ? { clipManifest: input.clipManifest } : {}),
           languageCodes: input.languageCodes,
           updatedAt: now,
           completedAt: now
@@ -340,7 +351,8 @@ export class MongoTranscriptionRepository {
         $unset: {
           errorCode: '', errorMessage: '', retryable: '', processingStartedAt: '', stage: '', diarization: '',
           nextAttemptAt: '', lastErrorStage: '',
-          ...(input.turns ? {} : { turns: '' }), ...(input.diarizer ? {} : { diarizer: '' })
+          ...(input.turns ? {} : { turns: '' }), ...(input.diarizer ? {} : { diarizer: '' }),
+          ...(input.clipManifest ? {} : { clipManifest: '' })
         }
       },
       { returnDocument: 'after' }

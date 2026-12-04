@@ -97,7 +97,8 @@ test('drops a saved sub-100 ms diarization fragment when resuming a failed trans
       diarizer: { model: 'synthetic-model', revision: 'test-revision' },
       clips: [
         { id: 'turn-1', speaker: 'Speaker 1', startMs: 0, endMs: 400, overlapsSpeech: false },
-        { id: 'turn-2', speaker: 'Speaker 2', startMs: 400, endMs: 417, overlapsSpeech: false }
+        { id: 'turn-2', speaker: 'Speaker 2', startMs: 400, endMs: 417, overlapsSpeech: false },
+        { id: 'turn-3', speaker: 'Speaker 2', startMs: 500, endMs: 900, overlapsSpeech: false }
       ]
     }
   };
@@ -108,17 +109,25 @@ test('drops a saved sub-100 ms diarization fragment when resuming a failed trans
     provider: {
       async transcribe({ recordingId }) {
         calls.push(recordingId);
-        return { text: 'Synthetic speech', languageCodes: ['en'], model: 'gpt-transcribe' };
+        return { text: recordingId.endsWith('turn-3') ? '' : 'Synthetic speech', languageCodes: ['en'], model: 'gpt-transcribe' };
       }
     },
     checkpoint: async () => undefined,
     signal: new AbortController().signal
   });
 
-  expect(calls).toEqual(['synthetic-short-turn-retry-turn-1']);
+  expect(calls).toEqual(['synthetic-short-turn-retry-turn-1', 'synthetic-short-turn-retry-turn-3']);
   expect(completed.turns).toEqual([{
     id: 'turn-1', speaker: 'Speaker 1', startMs: 0, endMs: 400,
     overlapsSpeech: false, text: 'Synthetic speech'
   }]);
   expect(completed.diarizer).toEqual({ model: 'synthetic-model', revision: 'test-revision' });
+  expect(completed.clipManifest).toEqual({
+    version: 'pyannote-pcm16-v1', audioSha256,
+    diarizer: { model: 'synthetic-model', revision: 'test-revision' },
+    clips: [
+      { id: 'turn-1', speaker: 'Speaker 1', startMs: 0, endMs: 400, overlapsSpeech: false },
+      { id: 'turn-3', speaker: 'Speaker 2', startMs: 500, endMs: 900, overlapsSpeech: false }
+    ]
+  });
 });

@@ -225,6 +225,7 @@ export class OpenAITranscriptionWorker {
         transcriptText: result.text,
         turns: result.turns,
         diarizer: result.diarizer,
+        clipManifest: result.clipManifest,
         languageCodes: result.languageCodes,
         model: result.model
       });

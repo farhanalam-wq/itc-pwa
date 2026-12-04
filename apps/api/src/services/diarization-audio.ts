@@ -6,6 +6,8 @@ export const MAX_RECORDING_MS = MAX_TRANSCRIBABLE_RECORDING_SECONDS * 1000;
 const MAX_CLIP_MS = 30_000;
 const MERGE_GAP_MS = 250;
 export const MIN_TRANSCRIBABLE_CLIP_MS = 100;
+export const MAX_TRANSCRIPTION_CLIPS = 500;
+export const TRANSCRIPTION_CLIP_VERSION = 'pyannote-pcm16-v1';
 
 interface Interval {
   startMs: number;
