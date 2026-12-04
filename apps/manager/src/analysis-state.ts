@@ -47,8 +47,8 @@ export function canRetryAudioPreparation(recording: RecordingMetadata): boolean 
   const code = audioPreparationErrorCode(recording);
   if (!code) return false;
   // These cannot succeed on retry: the original is missing, too long, empty, or
-  // the output exceeds the transport limit. Keep the original playable instead.
-  return !['original_audio_unavailable', 'audio_too_large', 'empty_audio', 'denoise_output_too_large'].includes(code);
+  // the prepared audio exceeds a transport limit. Keep the original playable.
+  return !['original_audio_unavailable', 'audio_too_large', 'empty_audio', 'denoise_input_too_large', 'denoise_output_too_large'].includes(code);
 }
 
 export function audioPreparationFailureCopy(recording: RecordingMetadata): string {
@@ -63,6 +63,8 @@ export function audioPreparationFailureCopy(recording: RecordingMetadata): strin
       return 'The prepared audio did not match the recording duration.';
     case 'denoise_output_too_large':
       return 'The prepared audio exceeded the analysis size limit. Ask the API operator to check the denoising configuration.';
+    case 'denoise_input_too_large':
+      return 'The prepared audio exceeded the denoise transport limit. Ask the API operator to check the denoising configuration.';
     case 'original_audio_unavailable':
       return 'The stored original is unavailable. Re-upload or re-record before analysis.';
     default:

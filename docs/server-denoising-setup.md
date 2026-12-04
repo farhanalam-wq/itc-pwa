@@ -51,7 +51,7 @@ bun run backfill:denoise -- --limit 25
 bun run backfill:denoise -- --recording-id <recording-id>
 ```
 
-The script resets matching jobs to `stage: 'preparing'` and clears the terminal error. It does not call Modal itself; the running API drains the queue on its next cycle. Use `--limit` and the built-in batch pause to keep Modal cost predictable.
+The script matches either the artifact error code or the queue entry's error code, so legacy jobs that only recorded `denoised_audio_unavailable` are included. It resets matching jobs to `stage: 'preparing'` and clears the terminal error. Permanent input failures (`audio_too_large`, `empty_audio`, `original_audio_unavailable`, `unsupported_audio_format`) are never reset. The script does not call Modal itself; the running API drains the queue on its next cycle. Use `--limit` and the built-in batch pause to keep Modal cost predictable.
 
 ## Local development
 

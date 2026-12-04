@@ -57,6 +57,14 @@ test('over-limit recordings keep the original playable without a false retry', (
   });
   expect(canRetryAudioPreparation(tooLarge)).toBe(false);
   expect(audioPreparationFailureCopy(tooLarge)).toContain('10-minute analysis limit');
+
+  const transportTooLarge = recording({
+    analysisState: 'error',
+    denoisedAnalysisAudio: { state: 'failed', source: 'server', errorCode: 'denoise_input_too_large' }
+  });
+  expect(isAudioPreparationFailure(transportTooLarge)).toBe(true);
+  expect(canRetryAudioPreparation(transportTooLarge)).toBe(false);
+  expect(audioPreparationFailureCopy(transportTooLarge)).toContain('transport limit');
 });
 
 test('transcription failures are not mistaken for audio preparation failures', () => {
