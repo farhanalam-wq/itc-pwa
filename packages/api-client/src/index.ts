@@ -29,7 +29,12 @@ export interface ApiRuntimeHealth {
   uploads: 'configured' | 'not-configured';
   analysis: 'configured' | 'not-configured';
   storageDriver: 'local' | 's3';
+  recordingControl?: boolean;
 }
+
+export type RecordingControlState =
+  | { state: 'ready' }
+  | { state: 'start' | 'stop'; visitId: string; startRemainingMs: number; consentRecordedAt: string };
 
 export interface SignedRecordingUrl {
   url: string;
@@ -140,6 +145,9 @@ export class ApiClientError extends Error {
 
 export interface ApiClient {
   getHealth(): Promise<ApiHealthResponse>;
+  registerRecordingReceiver(receiverToken: string, signal: AbortSignal): Promise<{ ok: boolean }>;
+  getRecordingControl(receiverToken: string, ready: boolean, signal: AbortSignal): Promise<RecordingControlState>;
+  finishRecordingControl(receiverToken: string, visitId: string, signal: AbortSignal): Promise<{ ok: boolean }>;
   getAdminAuthStatus(): Promise<AdminAuthStatus>;
   bootstrapAdmin(input: AdminBootstrapRequest): Promise<AdminIdentity>;
   loginAdmin(input: AdminLoginRequest): Promise<AdminIdentity>;
@@ -260,6 +268,23 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
 
   return {
     getHealth: () => request<ApiHealthResponse>('/health'),
+    registerRecordingReceiver: (receiverToken, signal) => request<{ ok: boolean }>('/v1/recording-control/receiver', {
+      method: 'POST',
+      body: JSON.stringify({ receiverToken }),
+      signal
+    }),
+    getRecordingControl: (receiverToken, ready, signal) =>
+      request<RecordingControlState>('/v1/recording-control/receiver', {
+        headers: { Authorization: 'Bearer ' + receiverToken, 'X-Recording-Ready': String(ready) },
+        cache: 'no-store',
+        signal
+      }),
+    finishRecordingControl: (receiverToken, visitId, signal) =>
+      request<{ ok: boolean }>(`/v1/recording-control/receiver/recordings/${encodeURIComponent(visitId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer ' + receiverToken },
+        signal
+      }),
     getAdminAuthStatus: () => request<AdminAuthStatus>('/v1/auth/status'),
     bootstrapAdmin: (input) => request<AdminIdentity>('/v1/auth/bootstrap', {
       method: 'POST',

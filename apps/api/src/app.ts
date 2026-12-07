@@ -1,4 +1,5 @@
 import { Elysia, t } from 'elysia';
+import { recordingControlRoutes } from './recording-control';
 import { transcriptionComparisonProviders } from '@itc/domain';
 import type {
   AnalysisState,
@@ -439,6 +440,7 @@ export interface ApiRuntimeInfo {
   uploads: 'configured' | 'not-configured';
   analysis: 'configured' | 'not-configured';
   storageDriver: 'local' | 's3';
+  recordingControl: boolean;
 }
 
 function isAudioPipelineConfigured(): boolean {
@@ -464,6 +466,7 @@ export interface CreateAppOptions {
   conversationAnalysisWorker?: ConversationAnalysisWorker;
   transcriptComparisons?: MongoTranscriptionComparisonRepository;
   comparisonWorker?: TranscriptionComparisonWorker;
+  recordingWebhookToken?: string;
 }
 
 /**
@@ -483,7 +486,8 @@ export function createApp(options: CreateAppOptions = {}) {
     conversationAnalyses,
     conversationAnalysisWorker,
     transcriptComparisons,
-    comparisonWorker
+    comparisonWorker,
+    recordingWebhookToken = Bun.env.RECORDING_WEBHOOK_TOKEN?.trim() || undefined
   } = options;
   const managerOrigin = readManagerOrigin();
   const sessionCookieSchema = t.Object({
@@ -572,6 +576,7 @@ export function createApp(options: CreateAppOptions = {}) {
   };
 
   return new Elysia()
+    .use(recordingControlRoutes(recordingWebhookToken))
     .get('/health', () => ({
       status: 'ok' as const,
       service: 'itc-field-source-api',
@@ -579,7 +584,8 @@ export function createApp(options: CreateAppOptions = {}) {
         persistence: repository instanceof DemoRecordingRepository ? 'in-memory-demo' as const : 'mongodb' as const,
         uploads: 'configured' as const,
         analysis: isAudioPipelineConfigured() ? 'configured' as const : 'not-configured' as const,
-        storageDriver: recordingStorage.driver
+        storageDriver: recordingStorage.driver,
+        recordingControl: Boolean(recordingWebhookToken)
       } satisfies ApiRuntimeInfo
     }))
     .get('/v1/auth/status', {

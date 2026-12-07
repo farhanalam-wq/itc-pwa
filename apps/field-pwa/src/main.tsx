@@ -1,7 +1,7 @@
-import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { StrictMode, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MAX_TRANSCRIBABLE_RECORDING_SECONDS } from '@itc/domain';
-import { createApiClient } from '@itc/api-client';
+import { ApiClientError, createApiClient, type RecordingControlState } from '@itc/api-client';
 import '@fontsource-variable/hanken-grotesk';
 import { registerFieldServiceWorker } from './pwa/register-service-worker';
 import {
@@ -27,6 +27,11 @@ import './styles.css';
 type Screen = 'capture' | 'history';
 type RecorderState = 'ready' | 'starting' | 'recording' | 'paused' | 'stopping';
 type Notice = { kind: 'info' | 'success' | 'error'; text: string };
+interface RemoteCapture {
+  visitId: string;
+  consentRecordedAt: string;
+  startDeadline: number;
+}
 interface ActiveDenoisedCapture {
   recorder: MediaRecorder;
   intentionalStop: boolean;
@@ -246,6 +251,9 @@ function FieldApp() {
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [chunkQueue, setChunkQueue] = useState<ChunkUploadProgress[]>([]);
+  const [remoteControlEnabled, setRemoteControlEnabled] = useState(false);
+  const remoteCaptureRef = useRef<RemoteCapture | null>(null);
+  const remoteBrowserTokenRef = useRef<string | null>(null);
   const writerRef = useRef<RecordingWriter | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const denoisedCaptureRef = useRef<ActiveDenoisedCapture | null>(null);
@@ -338,7 +346,9 @@ function FieldApp() {
   const refreshApiHealth = useCallback(async () => {
     if (!navigator.onLine) return;
     try {
-      setApiHealth(await apiClient.getHealth());
+      const health = await apiClient.getHealth();
+      setApiHealth(health);
+      if (health.runtime.recordingControl) setRemoteControlEnabled(true);
     } catch {
       setApiHealth(null);
     }
@@ -697,18 +707,109 @@ function FieldApp() {
     startDenoisedCapture(recordingId, stream, mimeType, session);
   }
 
-  async function handleStart() {
+  const remoteReady = useEffectEvent(() => canStart && !startInProgressRef.current
+    && document.visibilityState === 'visible');
+
+  const beginRemoteCapture = useEffectEvent((
+    state: Extract<RecordingControlState, { visitId: string }>, requestedAt: number
+  ): RemoteCapture | undefined => {
+    const startDeadline = requestedAt + state.startRemainingMs;
+    if (!remoteReady() || performance.now() >= startDeadline) return;
+
+    const capture = { visitId: state.visitId, consentRecordedAt: state.consentRecordedAt, startDeadline };
+    remoteCaptureRef.current = capture;
+    setScreen('capture');
+    void handleStart(capture);
+    return capture;
+  });
+
+  const endRemoteCapture = useEffectEvent((capture: RemoteCapture | undefined) => {
+    if (!capture || remoteCaptureRef.current !== capture) return;
+    if (recorderRef.current) handleStop();
+    else remoteCaptureRef.current = null;
+  });
+
+  useEffect(() => {
+    if (!remoteControlEnabled || !support.supported || !navigator.mediaDevices?.getUserMedia
+      || typeof MediaRecorder === 'undefined') return;
+    const receiverToken = remoteBrowserTokenRef.current ??= crypto.randomUUID();
+    const controller = new AbortController();
+    const requestSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]);
+    let timer: number | undefined;
+    let registered = false;
+    let handledVisitId: string | undefined;
+    let capture: RemoteCapture | undefined;
+
+    async function checkCommands() {
+      if (!registered) {
+        if (!remoteReady()) return;
+        await apiClient.registerRecordingReceiver(receiverToken, requestSignal());
+        registered = true;
+      }
+      if (controller.signal.aborted) return;
+
+      const requestedAt = performance.now();
+      const state = await apiClient.getRecordingControl(receiverToken, remoteReady(), requestSignal());
+      if (controller.signal.aborted) return;
+      if (state.state === 'ready') {
+        endRemoteCapture(capture);
+        capture = undefined;
+        return;
+      }
+      if (state.visitId !== handledVisitId) {
+        handledVisitId = state.visitId;
+        capture = state.state === 'start' ? beginRemoteCapture(state, requestedAt) : undefined;
+      }
+      if (state.state === 'stop') endRemoteCapture(capture);
+      if (!capture || remoteCaptureRef.current !== capture) {
+        await apiClient.finishRecordingControl(receiverToken, state.visitId, requestSignal());
+      }
+    }
+
+    async function poll() {
+      if (controller.signal.aborted) return;
+      try {
+        await checkCommands();
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiClientError && error.status === 404) {
+          endRemoteCapture(capture);
+          capture = undefined;
+          registered = false;
+        }
+      }
+      timer = window.setTimeout(() => { void poll(); }, 1000);
+    }
+
+    void poll();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      if (capture && remoteCaptureRef.current === capture) remoteCaptureRef.current = null;
+    };
+  }, [remoteControlEnabled]);
+
+  async function handleStart(remote?: RemoteCapture) {
+    if (startInProgressRef.current || recorderState !== 'ready') return;
     setNotice(null);
     if (!support.supported) {
+      if (remoteCaptureRef.current === remote) remoteCaptureRef.current = null;
       setNotice({ kind: 'error', text: support.reason ?? 'This browser cannot save recordings to durable local storage.' });
       return;
     }
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      if (remoteCaptureRef.current === remote) remoteCaptureRef.current = null;
       setNotice({ kind: 'error', text: 'This browser does not support microphone recording. Open the installed PWA in a current browser.' });
       return;
     }
 
-    if (startInProgressRef.current || recorderState !== 'ready') return;
+    function checkRemoteStart() {
+      if (remote && (remoteCaptureRef.current !== remote
+        || document.visibilityState !== 'visible' || performance.now() >= remote.startDeadline)) {
+        throw new Error('Remote recording ended before the microphone was ready.');
+      }
+    }
+
     startInProgressRef.current = true;
     setRecorderState('starting');
     setNotice({ kind: 'info', text: deviceDenoiseEnabled
@@ -737,6 +838,7 @@ function FieldApp() {
         audio: audioConstraints
       });
       streamRef.current = stream;
+      checkRemoteStart();
       void refreshMicrophones().catch(() => undefined);
       const preferredMimeType = getPreferredMimeType();
       const recorder = preferredMimeType ? new MediaRecorder(stream, { mimeType: preferredMimeType }) : new MediaRecorder(stream);
@@ -745,10 +847,12 @@ function FieldApp() {
       const startedAt = new Date().toISOString();
       const writer = await recordingStore.create({
         mimeType,
-        consentRecordedAt: startedAt,
+        visitId: remote?.visitId,
+        consentRecordedAt: remote?.consentRecordedAt ?? startedAt,
         startedAt
       });
       writerRef.current = writer;
+      checkRemoteStart();
       writeErrorRef.current = null;
       stopRequestedRef.current = false;
       stopReasonRef.current = 'user';
@@ -810,6 +914,7 @@ function FieldApp() {
       if (!isPersistent) void recordingStore.requestDurability().then((value) => setIsPersistent(value)).catch(() => undefined);
       await refreshLocalState();
     } catch (error) {
+      if (remoteCaptureRef.current === remote) remoteCaptureRef.current = null;
       const failedCapture = denoisedCaptureRef.current;
       if (failedCapture) {
         failedCapture.failure = { reason: 'Original recording startup failed.', errorCode: 'raw_recording_start_failed', state: 'failed' };
@@ -888,6 +993,7 @@ function FieldApp() {
       pausedAtRef.current = 0;
       stopRequestedRef.current = false;
       stopReasonRef.current = 'user';
+      remoteCaptureRef.current = null;
       setRecorderState('ready');
       void refreshLocalState();
     }
@@ -1024,7 +1130,6 @@ function FieldApp() {
               {checkingMicrophones ? 'Checking…' : 'Show available microphones'}
             </button>
           </div>}
-
         </section>
 
         <section className={`recorder-panel ${recorderState === 'recording' ? 'is-recording' : ''} ${recorderState === 'paused' ? 'is-paused' : ''}`} aria-label="Recording controls">
